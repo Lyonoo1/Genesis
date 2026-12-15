@@ -504,7 +504,8 @@ detect_changed_services() {
   local changed_files
   changed_files="$(run_git diff --name-only "$from_commit" "$to_commit" 2>/dev/null || true)"
   if [ -z "$changed_files" ]; then
-    echo "api web"
+    # 空 commit（无文件变更）无需重编镜像
+    echo ""
     return 0
   fi
 
@@ -787,10 +788,12 @@ cmd_deploy() {
     exit 1
   fi
 
-  # 如 nginx/nginx.conf 变动则热重载容器内 nginx
-  if run_git diff --name-only "$prev_commit" "$new_commit" 2>/dev/null | grep -q '^nginx/'; then
-    echo "🔄 检测到 nginx/ 配置变更，热重载 $NGINX_CONTAINER..."
-    run_docker exec "$NGINX_CONTAINER" nginx -t && run_docker exec "$NGINX_CONTAINER" nginx -s reload || run_compose restart nginx
+  # 无论 nginx.conf 是否变动，容器重建后强制重载 nginx 刷新 Docker 内网 upstream DNS 缓存（防 502）
+  echo "🔄 热重载 $NGINX_CONTAINER 刷新 upstream DNS 缓存..."
+  if run_docker exec "$NGINX_CONTAINER" nginx -t >/dev/null 2>&1; then
+    run_docker exec "$NGINX_CONTAINER" nginx -s reload >/dev/null 2>&1 || run_compose restart nginx
+  else
+    run_compose restart nginx
   fi
 
   # 6. 四维深度健康检查 + 防 crash-loop 稳态观察
