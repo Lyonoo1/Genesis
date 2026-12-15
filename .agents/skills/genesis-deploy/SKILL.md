@@ -19,7 +19,7 @@ Genesis 电脑端与手机端统一使用同一套发布体系：**统一入口 
 - **线上访问地址**：`https://petpalapp.cn/genesis`（子路径 `/genesis`，宿主机 `/etc/nginx/sites-available/petpal` 反代 `^~ /genesis` → `http://127.0.0.1:8888`）
 - **免密 SSH 连接**：`ssh -o BatchMode=yes -o ConnectTimeout=6 ubuntu@124.221.147.57`（`ubuntu` 拥有免密 `sudo`）
 - **服务器代码目录与容器编排**：`/opt/genesis`；`docker-compose.prod.yml`（3 容器：`genesis-api` `:8000`、`genesis-web` `:3000`、`genesis-nginx` `8888:80`）
-- **自动部署 Webhook**：`http://124.221.147.57/genesis-deploy-hook`（独立 PM2 进程 `genesis-webhook` 监听 `127.0.0.1:3110`，HMAC-SHA256 验签，配置在 `~/genesis-webhook/.env`，与同机 `yqhp-webhook` `:3109` 物理隔离）
+- **自动部署 Webhook**：`http://124.221.147.57/genesis-deploy-hook`（独立 PM2 进程 `genesis-webhook` 监听 `127.0.0.1:3111`，HMAC-SHA256 验签，配置在 `~/genesis-webhook/.env`，与同机 `yqhp-webhook` `:3109`、`PetPal` `:3110` 物理隔离）
 - **真实数据与环境变量**：
   - Docker 命名卷 `genesis-data`（宿主机 `/var/lib/docker/volumes/genesis-data/_data/genesis.db`）与 `genesis-sandboxes`
   - 环境变量：`/opt/genesis/.env`（`GENESIS_PORT=8888`）、`/opt/genesis/api/.env`（生产密钥/Supabase/LLM Keys）

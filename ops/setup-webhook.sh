@@ -15,7 +15,7 @@ APP_DIR="${APP_DIR:-/opt/genesis}"
 WORK_DIR="${WEBHOOK_DIR:-$HOME/genesis-webhook}"
 BACKUP_DIR="${BACKUP_DIR:-$HOME/genesis-backups}"
 PM2_NAME="${PM2_NAME:-genesis-webhook}"
-WEBHOOK_PORT="${WEBHOOK_PORT:-3110}"
+WEBHOOK_PORT="${WEBHOOK_PORT:-3111}"
 WEBHOOK_PREFIX="${WEBHOOK_PREFIX:-/genesis-deploy-hook}"
 NGINX_SITE="${NGINX_SITE:-/etc/nginx/sites-available/petpal}"
 

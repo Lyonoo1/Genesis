@@ -44,7 +44,7 @@ function loadEnvFile(filePath) {
 loadEnvFile(ENV_FILE);
 
 const HOST = process.env.WEBHOOK_HOST || '127.0.0.1';
-const PORT = Number(process.env.WEBHOOK_PORT || 3110);
+const PORT = Number(process.env.WEBHOOK_PORT || 3111);
 const ROUTE_PREFIX = (process.env.WEBHOOK_PREFIX || '/genesis-deploy-hook').replace(/\/+$/, '');
 const EXPECTED_REPO = process.env.WEBHOOK_REPO || 'Lyonoo1/Genesis';
 const EXPECTED_REF = process.env.WEBHOOK_REF || 'refs/heads/main';
