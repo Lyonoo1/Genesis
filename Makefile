@@ -3,7 +3,7 @@
 # ==============================================================================
 
 SHELL := /bin/bash
-.PHONY: help dev dev-api dev-web install test test-api test-web build clean docker-up docker-down
+.PHONY: help dev dev-api dev-web install test test-api test-web build clean docker-up docker-down prod-up prod-down prod-logs deploy deploy-push rollback prod-status prod-health
 
 help:
 	@echo "Genesis 命令集:"
@@ -16,6 +16,11 @@ help:
 	@echo "  make clean        - 清理缓存、日志与临时沙箱目录"
 	@echo "  make docker-up    - 启动 Docker Compose 容器编排"
 	@echo "  make docker-down  - 停止 Docker Compose 容器编排"
+	@echo "  make deploy       - 统一上线发版 (自动选路 SSH/Webhook/Actions)"
+	@echo "  make deploy-push  - 本地双端校验 + 零停机上线 + 验收后推 origin/main"
+	@echo "  make rollback     - 紧急秒级回滚 (可指定 SHA=xxx)"
+	@echo "  make prod-status  - 查看线上版本、容器、镜像快照与 SQLite 备份状态"
+	@echo "  make prod-health  - 执行线上四维深度健康检查"
 
 # 本地联调
 dev:
@@ -75,3 +80,19 @@ prod-down:
 
 prod-logs:
 	docker compose -f docker-compose.prod.yml logs -f --tail=100
+
+# 统一自动化发版与运维入口（电脑 & 手机共用）
+deploy:
+	@bash ./ops/release.sh deploy
+
+deploy-push:
+	@bash ./ops/release.sh deploy --push
+
+rollback:
+	@bash ./ops/release.sh rollback $(SHA)
+
+prod-status:
+	@bash ./ops/release.sh status
+
+prod-health:
+	@bash ./ops/release.sh health

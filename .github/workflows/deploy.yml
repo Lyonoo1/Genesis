@@ -1,0 +1,173 @@
+name: Deploy Genesis to Tencent Cloud
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.gitignore'
+  workflow_dispatch:
+    inputs:
+      action:
+        description: '执行动作：deploy（正常部署）或 rollback（手动回滚）'
+        required: true
+        default: 'deploy'
+        type: choice
+        options:
+          - deploy
+          - rollback
+      rollback_commit:
+        description: '仅 rollback 时生效：目标 commit hash（留空则回滚到 ~/genesis-backups/prev-release-commit）'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: deploy-genesis-prod
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Resolve action & validate inputs
+        id: meta
+        env:
+          DEPLOY_ACTION: ${{ github.event_name == 'workflow_dispatch' && inputs.action || 'deploy' }}
+          ROLLBACK_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.rollback_commit || '' }}
+        run: |
+          if [ "$DEPLOY_ACTION" != "deploy" ] && [ "$DEPLOY_ACTION" != "rollback" ]; then
+            echo "❌ Invalid action: $DEPLOY_ACTION"
+            exit 1
+          fi
+          if [ -n "$ROLLBACK_COMMIT" ] && ! [[ "$ROLLBACK_COMMIT" =~ ^[a-fA-F0-9]{4,40}$ ]]; then
+            echo "❌ Invalid rollback_commit format: $ROLLBACK_COMMIT"
+            exit 1
+          fi
+          echo "action=$DEPLOY_ACTION" >> "$GITHUB_OUTPUT"
+          echo "rollback_commit=$ROLLBACK_COMMIT" >> "$GITHUB_OUTPUT"
+          if [ "$DEPLOY_ACTION" = "deploy" ]; then
+            echo "fetch_depth=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "fetch_depth=1" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check required secrets
+        env:
+          HAS_HOST: ${{ secrets.SERVER_HOST != '' }}
+          HAS_USER: ${{ secrets.SERVER_USER != '' }}
+          HAS_KEY: ${{ secrets.SERVER_SSH_KEY != '' }}
+        run: |
+          MISSING=()
+          [ "$HAS_HOST" != "true" ] && MISSING+=("SERVER_HOST")
+          [ "$HAS_USER" != "true" ] && MISSING+=("SERVER_USER")
+          [ "$HAS_KEY" != "true" ] && MISSING+=("SERVER_SSH_KEY")
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "❌ 缺少必要的 GitHub Secrets: ${MISSING[*]}"
+            echo "请参考 docs/deploy-guide.md 完成一次性密钥配置后再触发。"
+            exit 1
+          fi
+          echo "✅ GitHub Secrets 校验通过"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ steps.meta.outputs.fetch_depth }}
+
+      - name: Setup Node.js & pnpm (deploy only)
+        if: steps.meta.outputs.action == 'deploy'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Verify dual-platform Web + Desktop build gate (deploy only)
+        if: steps.meta.outputs.action == 'deploy'
+        run: |
+          npm install -g pnpm
+          cd web
+          pnpm install --frozen-lockfile
+          pnpm build
+          npx cross-env DESKTOP_BUILD=true pnpm build
+          test -f out/index.html
+          echo "✅ 双端兼容构建门禁（Web + Desktop Export）通过"
+
+      - name: Setup SSH
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT }}
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+        run: |
+          PORT="${SERVER_PORT:-22}"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$SERVER_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -p "$PORT" -T 10 -H "$SERVER_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+          chmod 600 ~/.ssh/known_hosts 2>/dev/null || true
+          cat > ~/.ssh/config <<EOF
+          Host genesis-prod
+            HostName ${SERVER_HOST}
+            User ${SERVER_USER}
+            Port ${PORT}
+            IdentityFile ~/.ssh/id_deploy
+            StrictHostKeyChecking accept-new
+            ConnectTimeout 15
+            ServerAliveInterval 15
+            ServerAliveCountMax 4
+          EOF
+          chmod 600 ~/.ssh/config
+          ssh genesis-prod "echo '✅ SSH 连通性校验通过:' \$(hostname) \$(whoami)"
+
+      - name: Sync incremental Git bundle to Tencent Cloud (deploy only)
+        if: steps.meta.outputs.action == 'deploy'
+        id: sync
+        run: |
+          TARGET_SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          REMOTE_BUNDLE=""
+          SERVER_HEAD="$(ssh genesis-prod 'sudo git -c safe.directory=/opt/genesis -C /opt/genesis rev-parse HEAD 2>/dev/null || git -C /opt/genesis rev-parse HEAD 2>/dev/null || true')"
+
+          if [ "$SERVER_HEAD" != "$TARGET_SHA" ]; then
+            BUNDLE_LOCAL="/tmp/genesis-${GITHUB_RUN_ID}.bundle"
+            if [ -n "$SERVER_HEAD" ] \
+              && git cat-file -e "${SERVER_HEAD}^{commit}" 2>/dev/null \
+              && git merge-base --is-ancestor "$SERVER_HEAD" "$TARGET_SHA" 2>/dev/null; then
+              git bundle create "$BUNDLE_LOCAL" "${SERVER_HEAD}..HEAD"
+              echo "📦 生成增量 Git bundle (${SERVER_HEAD:0:7}..${SHORT_SHA}): $(du -h "$BUNDLE_LOCAL" | awk '{print $1}')"
+            else
+              git bundle create "$BUNDLE_LOCAL" HEAD
+              echo "📦 生成完整 Git bundle (${SHORT_SHA}): $(du -h "$BUNDLE_LOCAL" | awk '{print $1}')"
+            fi
+            REMOTE_BUNDLE="/tmp/genesis-${GITHUB_RUN_ID}.bundle"
+            scp "$BUNDLE_LOCAL" "genesis-prod:${REMOTE_BUNDLE}"
+          else
+            echo "ℹ️ 服务器已是目标提交 ${SHORT_SHA}，无需传输 Git bundle"
+          fi
+
+          echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+          echo "remote_bundle=$REMOTE_BUNDLE" >> "$GITHUB_OUTPUT"
+
+      - name: Execute Deploy on Tencent Cloud
+        if: steps.meta.outputs.action == 'deploy'
+        env:
+          TARGET_SHA: ${{ steps.sync.outputs.target_sha }}
+          REMOTE_BUNDLE: ${{ steps.sync.outputs.remote_bundle }}
+          TRIGGER_SOURCE: github-actions:${{ github.run_id }}
+        run: |
+          ssh genesis-prod \
+            "APP_DIR='/opt/genesis' TARGET_SHA=$(printf '%q' "$TARGET_SHA") GIT_BUNDLE=$(printf '%q' "$REMOTE_BUNDLE") TRIGGER_SOURCE=$(printf '%q' "$TRIGGER_SOURCE") bash -s -- deploy" \
+            < ops/deploy-server.sh
+
+      - name: Execute Rollback on Tencent Cloud
+        if: steps.meta.outputs.action == 'rollback'
+        env:
+          ROLLBACK_COMMIT: ${{ steps.meta.outputs.rollback_commit }}
+          TRIGGER_SOURCE: github-actions-rollback:${{ github.run_id }}
+        run: |
+          ssh genesis-prod \
+            "APP_DIR='/opt/genesis' TRIGGER_SOURCE=$(printf '%q' "$TRIGGER_SOURCE") bash -s -- rollback $(printf '%q' "$ROLLBACK_COMMIT")" \
+            < ops/deploy-server.sh
