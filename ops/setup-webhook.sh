@@ -71,6 +71,7 @@ with open(site_path, "r", encoding="utf-8") as f:
 
 snippet = f"""
     location ^~ {prefix} {{
+        client_max_body_size 2m;
         proxy_pass http://127.0.0.1:{port};
         proxy_http_version 1.1;
         proxy_set_header Host $host;

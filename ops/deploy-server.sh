@@ -216,6 +216,9 @@ PY
     if [ "$summary" != "NO_DB" ]; then
       run_docker cp "${API_CONTAINER}:${container_tmp}" "$tmp_host"
       run_docker exec "$API_CONTAINER" rm -f "$container_tmp" >/dev/null 2>&1 || true
+      if [ -n "$SUDO" ]; then
+        $SUDO chown "$(id -u):$(id -g)" "$tmp_host" 2>/dev/null || true
+      fi
       chmod 600 "$tmp_host"
       mv -f "$tmp_host" "$dest_db"
       prune_files_keep "$BACKUP_DIR/genesis-db-*.sqlite" 20

@@ -165,6 +165,9 @@ PY
 
   $DOCKER_BIN cp "${API_CONTAINER}:${CONTAINER_TMP}" "$TMP_HOST_DB"
   $DOCKER_BIN exec "$API_CONTAINER" rm -f "$CONTAINER_TMP" >/dev/null 2>&1 || true
+  if [ "$EUID" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+    sudo chown "$(id -u):$(id -g)" "$TMP_HOST_DB" 2>/dev/null || true
+  fi
   chmod 600 "$TMP_HOST_DB"
   mv -f "$TMP_HOST_DB" "$DEST_DB"
   prune_keep "$TARGET_DIR" "genesis-db-*.sqlite" "$KEEP_DB"
