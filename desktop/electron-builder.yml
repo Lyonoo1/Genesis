@@ -14,11 +14,13 @@ extraResources:
     filter:
       - "**/*"
 
+afterPack: scripts/after-pack.js
+
 mac:
   category: public.app-category.developer-tools
   target:
     - dmg
-  hardenedRuntime: true
+  hardenedRuntime: false
   gatekeeperAssess: false
   artifactName: "Genesis-${version}-mac-${arch}.${ext}"
 
