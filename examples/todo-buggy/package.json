@@ -1,0 +1,11 @@
+{
+  "name": "todo-buggy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Genesis 体验案例用的示例项目：一个故意埋了 bug 的 Todo 应用（零依赖，Node 18+）",
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "dev": "node server.js"
+  }
+}

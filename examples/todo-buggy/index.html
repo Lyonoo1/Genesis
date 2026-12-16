@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>todo-buggy</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 480px; margin: 48px auto; padding: 0 16px; }
+      li { display: flex; gap: 8px; align-items: center; padding: 4px 0; }
+      li.done span { text-decoration: line-through; color: #999; }
+      li button { margin-left: auto; }
+      nav { display: flex; gap: 8px; margin: 12px 0; }
+      nav button[aria-pressed='true'] { font-weight: bold; }
+    </style>
+  </head>
+  <body>
+    <h1>Todos</h1>
+    <form id="new">
+      <input id="title" placeholder="要做什么？" autofocus />
+      <button>添加</button>
+    </form>
+    <nav>
+      <button data-filter="all" aria-pressed="true">全部</button>
+      <button data-filter="active">未完成</button>
+      <button data-filter="completed">已完成</button>
+      <button id="clear">清除已完成</button>
+    </nav>
+    <ul id="list"></ul>
+    <p><strong id="count">0</strong> 项未完成</p>
+
+    <script type="module">
+      import {
+        addTodo,
+        toggleTodo,
+        removeTodo,
+        filterTodos,
+        remainingCount,
+        clearCompleted,
+      } from './src/todo.js';
+
+      let todos = [];
+      let filter = 'all';
+      const $ = (s) => document.querySelector(s);
+
+      function render() {
+        $('#list').innerHTML = '';
+        for (const todo of filterTodos(todos, filter)) {
+          const li = document.createElement('li');
+          li.className = todo.done ? 'done' : '';
+          li.innerHTML = `<input type="checkbox" ${todo.done ? 'checked' : ''} /><span></span><button>✕</button>`;
+          li.querySelector('span').textContent = todo.title;
+          li.querySelector('input').onchange = () => { todos = toggleTodo(todos, todo.id); render(); };
+          li.querySelector('button').onclick = () => { todos = removeTodo(todos, todo.id); render(); };
+          $('#list').append(li);
+        }
+        $('#count').textContent = remainingCount(todos);
+        document.querySelectorAll('nav [data-filter]').forEach((b) =>
+          b.setAttribute('aria-pressed', String(b.dataset.filter === filter)),
+        );
+      }
+
+      $('#new').onsubmit = (e) => {
+        e.preventDefault();
+        try {
+          todos = addTodo(todos, $('#title').value);
+          $('#title').value = '';
+          render();
+        } catch (err) {
+          alert(err.message);
+        }
+      };
+      document.querySelectorAll('nav [data-filter]').forEach((b) => (b.onclick = () => { filter = b.dataset.filter; render(); }));
+      $('#clear').onclick = () => { todos = clearCompleted(todos); render(); };
+      render();
+    </script>
+  </body>
+</html>
