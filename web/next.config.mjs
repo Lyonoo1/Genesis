@@ -7,7 +7,7 @@ export default function nextConfig(phase) {
   const basePath = isDesktop ? "" : (process.env.NEXT_PUBLIC_BASE_PATH || "/genesis");
 
   return {
-    distDir: isDev ? ".next-dev" : isDesktop ? ".next-desktop" : ".next",
+    distDir: isDev ? ".next-dev" : isDesktop ? "out" : ".next",
     output: isDesktop ? "export" : undefined,
     basePath: basePath || undefined,
     assetPrefix: basePath || undefined,

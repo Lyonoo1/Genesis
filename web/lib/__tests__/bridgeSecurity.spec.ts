@@ -8,6 +8,7 @@ import {
   buildSanitizedShellEnv,
   getWsUrl,
   isAllowedRpcMethod,
+  expandHomeDir,
 } from "../../../scripts/genesis-bridge.mjs";
 
 describe("genesis-bridge.mjs 安全防线回归测试", () => {
@@ -104,5 +105,16 @@ describe("genesis-bridge.mjs 安全防线回归测试", () => {
       "ws://127.0.0.1:8000/api/bridge/ws"
     );
     expect(getWsUrl("https://genesis.example.com")).not.toContain("token=");
+  });
+
+  it("expandHomeDir 正确展开 ~ 与 ~/ 前缀为当前用户家目录", () => {
+    expect(expandHomeDir("~")).toBe(os.homedir());
+    expect(expandHomeDir("~/Desktop/my-project")).toBe(
+      path.join(os.homedir(), "Desktop/my-project")
+    );
+    expect(expandHomeDir("~\\Desktop\\my-project")).toBe(
+      path.join(os.homedir(), "Desktop\\my-project")
+    );
+    expect(expandHomeDir("/tmp/demo")).toBe("/tmp/demo");
   });
 });

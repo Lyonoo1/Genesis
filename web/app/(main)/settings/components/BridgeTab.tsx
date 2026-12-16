@@ -27,8 +27,9 @@ export function BridgeTab() {
   const [copiedToken, setCopiedToken] = useState<boolean>(false);
 
   // 用户可自适应配置本地目录与服务器地址
-  const [targetDir, setTargetDir] = useState<string>("/Users/lyon/Desktop/你的项目");
+  const [targetDir, setTargetDir] = useState<string>("~/Desktop/my-project");
   const [serverUrl, setServerUrl] = useState<string>("");
+  const [osTab, setOsTab] = useState<"unix" | "windows">("unix");
 
   useEffect(() => {
     const currentToken = getAuthToken();
@@ -37,6 +38,10 @@ export function BridgeTab() {
     if (typeof window !== "undefined") {
       const full = `${window.location.origin}${getBasePath()}`.replace(/\/+$/, "");
       setServerUrl(full);
+    }
+
+    if (typeof navigator !== "undefined" && /Win/i.test(navigator.platform || navigator.userAgent)) {
+      setOsTab("windows");
     }
   }, []);
 
@@ -60,8 +65,10 @@ export function BridgeTab() {
     return () => clearInterval(timer);
   }, [checkStatus]);
 
-  const activeServer = serverUrl || "http://124.221.147.57";
-  const runCommand = `node scripts/genesis-bridge.mjs --server ${activeServer} --token ${token || "<TOKEN>"} --dir "${targetDir}"`;
+  const activeServer = (serverUrl.trim() || "http://124.221.147.57").replace(/\/+$/, "");
+  const unixCommand = `mkdir -p ~/.genesis && curl -fsSL "${activeServer}/bridge.mjs" -o ~/.genesis/bridge.mjs && node ~/.genesis/bridge.mjs --server "${activeServer}" --token "${token || "<TOKEN>"}" --dir "${targetDir}"`;
+  const windowsCommand = `New-Item -ItemType Directory -Force -Path "$HOME\\.genesis" | Out-Null; Invoke-WebRequest -UseBasicParsing "${activeServer}/bridge.mjs" -OutFile "$HOME\\.genesis\\bridge.mjs"; node "$HOME\\.genesis\\bridge.mjs" --server "${activeServer}" --token "${token || "<TOKEN>"}" --dir "${targetDir}"`;
+  const runCommand = osTab === "windows" ? windowsCommand : unixCommand;
 
   const handleCopyCmd = () => {
     navigator.clipboard.writeText(runCommand);
@@ -179,7 +186,7 @@ export function BridgeTab() {
                 type="text"
                 value={targetDir}
                 onChange={(e) => setTargetDir(e.target.value)}
-                placeholder="/Users/lyon/Desktop/你的项目"
+                placeholder="~/Desktop/my-project"
                 className="w-full h-9 px-3 rounded-xl bg-[#141416] border border-[#2C2C33] text-xs font-mono text-white focus:outline-none focus:border-blue-500/60 transition-colors"
               />
             </div>
@@ -196,11 +203,37 @@ export function BridgeTab() {
             </div>
           </div>
 
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <label className="text-xs font-medium text-[#A1A1AA]">
-                在本地终端执行以下命令 (已自动拼接凭据与参数)：
-              </label>
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <label className="text-xs font-medium text-[#A1A1AA]">
+                  在本地终端执行以下命令 (自动拉取客户端并拼接凭据)：
+                </label>
+                <div className="inline-flex items-center rounded-lg bg-[#141416] border border-[#2C2C33] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setOsTab("unix")}
+                    className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer ${
+                      osTab === "unix"
+                        ? "bg-[#27272a] text-white font-medium"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    macOS / Linux
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOsTab("windows")}
+                    className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer ${
+                      osTab === "windows"
+                        ? "bg-[#27272a] text-white font-medium"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    Windows (PowerShell)
+                  </button>
+                </div>
+              </div>
               <button
                 type="button"
                 onClick={handleCopyCmd}
@@ -288,7 +321,10 @@ export function BridgeTab() {
             <strong className="text-zinc-200">即时可控：</strong>只要在本地终端按下 <code className="text-amber-300">Ctrl + C</code>，长连接立刻中断，云端 Agent 即刻丧失一切本地访问权限。
           </li>
           <li>
-            <strong className="text-zinc-200">Token 记忆：</strong>本地客户端首次连接成功后会自动将 Token 安全存储在 <code className="text-amber-300">~/.genesis/bridge_token</code>，后续在项目目录下直接运行 <code className="text-emerald-300">node scripts/genesis-bridge.mjs</code> 即可极速连通。
+            <strong className="text-zinc-200">配置记忆：</strong>本地客户端首次传入参数后会自动将服务端地址与 Token 安全保存在 <code className="text-amber-300">~/.genesis/bridge_server</code> 与 <code className="text-amber-300">~/.genesis/bridge_token</code>，后续切到任意项目目录直接运行 <code className="text-emerald-300">node ~/.genesis/bridge.mjs</code> 即可直连。
+          </li>
+          <li>
+            <strong className="text-zinc-200">权限提示：</strong>请勿使用 <code className="text-amber-300">sudo</code> 运行 Bridge 客户端，以免 Agent 创建或修改的本地代码文件属主变为 <code className="text-amber-300">root</code>。
           </li>
         </ul>
       </div>
