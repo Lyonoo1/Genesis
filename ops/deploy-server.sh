@@ -179,9 +179,10 @@ sync_web_runtime_env() {
   if [ "${existing}"$'\n' != "$content" ] && [ "$existing" != "$content" ]; then
     local tmp_file="${web_runtime_env}.tmp.$$"
     umask 077
-    printf '%s' "$content" > "$tmp_file"
-    chmod 600 "$tmp_file"
-    mv -f "$tmp_file" "$web_runtime_env"
+    $SUDO install -m 600 /dev/null "$tmp_file"
+    printf '%s' "$content" | $SUDO tee "$tmp_file" >/dev/null
+    $SUDO chmod 600 "$tmp_file"
+    $SUDO mv -f "$tmp_file" "$web_runtime_env"
     echo "🔑 已从 api/.env 最小权限同步 JWT_SECRET 到 web/.env.runtime"
   fi
 }
