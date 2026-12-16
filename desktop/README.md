@@ -105,7 +105,7 @@ git tag desktop-v1.0.0 && git push origin desktop-v1.0.0
 
 | Runner | 平台 | 产物 |
 | :-- | :-- | :-- |
-| `macos-14` | macOS Apple Silicon (arm64) | `Genesis-x.y.z-mac-arm64.dmg` |
+| `macos-15` | macOS Apple Silicon (arm64) | `Genesis-x.y.z-mac-arm64.dmg` |
 | `macos-15-intel` | macOS Intel (x64) | `Genesis-x.y.z-mac-x64.dmg` |
 | `windows-latest` | Windows 10/11 x64 (beta) | `Genesis-Setup-x.y.z-win-x64.exe` |
 
