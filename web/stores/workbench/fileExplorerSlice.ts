@@ -50,12 +50,14 @@ export function createFileExplorerSlice(
 
       const canvas = useCanvasStore.getState();
       const artId = id || filePath || `art-${Date.now()}`;
+      const currentSessionId = get().activeSessionId;
       canvas.openArtifact({
         id: artId,
         title: fileName,
         filePath,
         content: content || "",
         language,
+        sessionId: currentSessionId || undefined,
       });
 
       // 1. 如果已存在打开相同文件的 Tab 且未指定强制新建，直接激活

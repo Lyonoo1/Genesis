@@ -1,10 +1,55 @@
 "use client";
 
-import React, { useState, useCallback, useRef, useEffect } from "react";
-import { Copy, Edit3, Check, X, CornerDownLeft } from "lucide-react";
+import React, { useState, useCallback, useRef, useEffect, useMemo } from "react";
+import {
+  Copy,
+  Edit3,
+  Check,
+  X,
+  CornerDownLeft,
+  Compass,
+  Layers,
+  Zap,
+  Sparkles,
+  FileCode,
+  Folder,
+  GitCompare,
+  SquareTerminal,
+  Code2,
+} from "lucide-react";
 import { Message } from "@/types";
 import { useChatStore } from "@/stores/useChatStore";
 import { Button, IconButton } from "@/components/ui";
+import {
+  parseMessageCommandTokens,
+  type ParsedCommandToken,
+} from "./SkillMentionDropdown";
+
+function renderCommandBadgeIcon(token: ParsedCommandToken) {
+  switch (token.kind) {
+    case "swarm":
+      return <Layers className="w-3 h-3 shrink-0 text-accent" />;
+    case "mode":
+      return token.name === "plan" ? (
+        <Compass className="w-3 h-3 shrink-0 text-accent" />
+      ) : (
+        <Zap className="w-3 h-3 shrink-0 text-fg-secondary" />
+      );
+    case "file":
+      return <FileCode className="w-3 h-3 shrink-0 text-fg-secondary" />;
+    case "folder":
+      return <Folder className="w-3 h-3 shrink-0 text-fg-secondary" />;
+    case "git-diff":
+      return <GitCompare className="w-3 h-3 shrink-0 text-accent" />;
+    case "terminal":
+      return <SquareTerminal className="w-3 h-3 shrink-0 text-fg-secondary" />;
+    case "selection":
+      return <Code2 className="w-3 h-3 shrink-0 text-accent" />;
+    case "skill":
+    default:
+      return <Sparkles className="w-3 h-3 shrink-0 text-fg-secondary" />;
+  }
+}
 
 interface UserMessageItemProps {
   message: Message;
@@ -18,6 +63,11 @@ export const UserMessageItem = React.memo(function UserMessageItem({
   const [isEditing, setIsEditing] = useState(false);
   const [editText, setEditText] = useState(message.content || "");
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const parsedCommand = useMemo(
+    () => parseMessageCommandTokens(message.content || "", message.active_skill_id),
+    [message.content, message.active_skill_id]
+  );
 
   useEffect(() => {
     return () => {
@@ -92,9 +142,52 @@ export const UserMessageItem = React.memo(function UserMessageItem({
             </div>
           </div>
         ) : (
-          <p className="text-prose font-sans text-fg-primary whitespace-pre-wrap break-words">
-            {message.content}
-          </p>
+          <div className="space-y-1.5">
+            {parsedCommand.tokens.length > 0 && (
+              <div
+                data-testid="user-message-commands"
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                {parsedCommand.tokens.map((token, idx) => {
+                  const isModeBadge = token.kind === "mode" || token.kind === "swarm";
+                  const isPathBadge =
+                    token.kind === "file" ||
+                    token.kind === "folder" ||
+                    token.kind === "selection";
+                  return (
+                    <span
+                      key={`${token.raw}-${idx}`}
+                      title={token.label ? `${token.raw} ${token.label}` : token.raw}
+                      className={`inline-flex items-center gap-1 h-5 px-2 rounded-ctrl text-2xs border max-w-[280px] ${
+                        isModeBadge
+                          ? "bg-elevated border-accent/40 text-fg-primary"
+                          : "bg-panel border-hairline text-fg-primary"
+                      }`}
+                    >
+                      {renderCommandBadgeIcon(token)}
+                      <span className="font-mono font-medium shrink-0">
+                        {isPathBadge ? `@${token.name}` : token.raw}
+                      </span>
+                      {token.label && (
+                        <span
+                          className={`text-fg-secondary truncate ${
+                            isPathBadge ? "font-mono" : "font-sans"
+                          }`}
+                        >
+                          {token.label}
+                        </span>
+                      )}
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+            {parsedCommand.body && (
+              <p className="text-prose font-sans text-fg-primary whitespace-pre-wrap break-words">
+                {parsedCommand.body}
+              </p>
+            )}
+          </div>
         )}
       </div>
 

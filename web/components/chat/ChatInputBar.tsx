@@ -13,6 +13,8 @@ import { ComposerToolbar } from "./ComposerToolbar";
 import {
   SkillMentionDropdown,
   SkillOption,
+  composePromptWithCommands,
+  detectMentionTriggerMatch,
   filterMentionOptions,
   parsePromptModeDirective,
 } from "./SkillMentionDropdown";
@@ -95,6 +97,7 @@ export function ChatInputBar({
   const [text, setText] = useState(initialPrompt);
   const [mounted, setMounted] = useState(false);
   const [mentionOpen, setMentionOpen] = useState(false);
+  const [mentionTriggerChar, setMentionTriggerChar] = useState<"@" | "/">("@");
   const [mentionQuery, setMentionQuery] = useState("");
   const [mentionRange, setMentionRange] = useState<{ start: number; end: number } | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -117,7 +120,13 @@ export function ChatInputBar({
   const [visibleMentions, setVisibleMentions] = useState<SkillOption[]>(() =>
     filterMentionOptions("", extraMentionOptions)
   );
-  const isModelConfigured = Boolean(mounted && activeModel && activeModel.apiKey?.trim());
+  const isModelConfigured = Boolean(
+    mounted &&
+      activeModel &&
+      (activeModel.hasApiKey ||
+        activeModel.maskedApiKey?.trim() ||
+        activeModel.apiKey?.trim())
+  );
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const barContainerRef = useRef<HTMLDivElement>(null);
@@ -150,32 +159,21 @@ export function ChatInputBar({
 
   const closeMention = () => {
     setMentionOpen(false);
+    setMentionTriggerChar("@");
     setDrilldownKind(null);
     setMentionQuery("");
     setMentionRange(null);
   };
 
   const detectMentionTrigger = (value: string, cursorPos: number) => {
-    const beforeCursor = value.slice(0, cursorPos);
-    const drillMatch = beforeCursor.match(/(?:^|\s)@(file|folder)\s([^\s@]*)$/i);
-    if (drillMatch) {
-      setMentionOpen(true);
-      setDrilldownKind(drillMatch[1].toLowerCase() === "folder" ? "folder" : "file");
-      setMentionQuery(drillMatch[2] || "");
-      setMentionRange({ start: beforeCursor.lastIndexOf("@"), end: cursorPos });
-      setMentionIndex(0);
-      return;
-    }
-    const match = beforeCursor.match(/(?:^|\s)@([^\s@]*)$/);
-    if (match) {
-      setMentionOpen(true);
-      setDrilldownKind(null);
-      setMentionQuery(match[1] || "");
-      setMentionRange({ start: beforeCursor.lastIndexOf("@"), end: cursorPos });
-      setMentionIndex(0);
-    } else {
-      closeMention();
-    }
+    const matched = detectMentionTriggerMatch(value, cursorPos);
+    if (!matched) return closeMention();
+    setMentionOpen(true);
+    setMentionTriggerChar(matched.triggerChar);
+    setDrilldownKind(matched.drilldownKind);
+    setMentionQuery(matched.query);
+    setMentionRange(matched.range);
+    setMentionIndex(0);
   };
 
   const handleSelectMention = (option: SkillOption) => {
@@ -231,6 +229,7 @@ export function ChatInputBar({
     const nextCursor = pos + inserted.length;
     setText(text.slice(0, pos) + inserted + text.slice(pos));
     setMentionOpen(true);
+    setMentionTriggerChar("@");
     setDrilldownKind(null);
     setMentionQuery("");
     setMentionRange({ start: nextCursor - 1, end: nextCursor });
@@ -249,52 +248,57 @@ export function ChatInputBar({
     if (!trimmed) return;
 
     const chat = useChatStore.getState();
-    if (parsed.explicitModeChanged) {
-      chat.setRunMode(parsed.mode, sessionScopeKey);
-      chat.setSwarmMode(parsed.swarmMode, sessionScopeKey);
-    }
     const effectiveMode = parsed.mode;
     const effectiveSwarmMode = parsed.swarmMode;
 
-    const activeSkillId = selectedSkill?.id || null;
+    const activeSkill = selectedSkill;
+    const activeSkillId = activeSkill?.id || null;
+    const contextsSnapshot = chat.getAttachedContexts(sessionScopeKey);
+    const promptWithCommands = composePromptWithCommands({
+      prompt: trimmed,
+      mode: effectiveMode,
+      explicitModeDirective: parsed.directive,
+      swarmMode: effectiveSwarmMode,
+      skillName: activeSkill?.name || activeSkillId,
+      attachedContexts: contextsSnapshot,
+    });
+
     if (targetProjectId && isProjectFolderMissing) await handleLinkFolder();
 
     const isRedirectActive = Boolean(effectiveSessionId && redirectBanner?.sessionId === effectiveSessionId);
     const shouldOverrideNow = hasPendingConfirmation || isRedirectActive;
     if (effectiveSessionId && shouldOverrideNow) useConfirmationStore.getState().resolveAllForSession(effectiveSessionId);
 
+    const clearComposerCommands = () => {
+      setText("");
+      closeMention();
+      setSelectedSkill(null);
+      chat.setRunMode("act", sessionScopeKey);
+      chat.setSwarmMode(false, sessionScopeKey);
+      if (contextsSnapshot.length > 0) {
+        chat.clearAttachedContexts(sessionScopeKey);
+      }
+      if (textareaRef.current) textareaRef.current.style.height = "auto";
+    };
+
     if (isStreaming) {
       if (effectiveSessionId) {
-        if (shouldOverrideNow) await chat.sendSteerMessage(effectiveSessionId, trimmed);
-        else await chat.enqueueSteering(effectiveSessionId, trimmed);
-        setText("");
-        closeMention();
-        if (textareaRef.current) textareaRef.current.style.height = "auto";
+        if (shouldOverrideNow) await chat.sendSteerMessage(effectiveSessionId, promptWithCommands);
+        else await chat.enqueueSteering(effectiveSessionId, promptWithCommands);
+        clearComposerCommands();
       }
       return;
     }
 
-    const contextsSnapshot = chat.getAttachedContexts(sessionScopeKey);
-    setText("");
-    closeMention();
-    setSelectedSkill(null);
-    if (textareaRef.current) textareaRef.current.style.height = "auto";
+    clearComposerCommands();
 
-    if (onSendWithPrompt) return onSendWithPrompt(trimmed, effectiveMode, activeSkillId, effectiveSwarmMode, contextsSnapshot);
+    if (onSendWithPrompt) return onSendWithPrompt(promptWithCommands, effectiveMode, activeSkillId, effectiveSwarmMode, contextsSnapshot);
     let targetSessionId = sessionId;
     if (!targetSessionId) {
       const newSession = await useSessionStore.getState().createSession("新对话", activeProjectId || undefined);
       targetSessionId = newSession.id;
-      if (contextsSnapshot.length > 0) {
-        contextsSnapshot.forEach((item) => chat.addAttachedContext(item, targetSessionId!));
-        chat.clearAttachedContexts("draft");
-      }
-      if (effectiveSwarmMode) {
-        chat.setSwarmMode(true, targetSessionId);
-        chat.setSwarmMode(false, "draft");
-      }
     }
-    chat.sendStreamMessage(targetSessionId, trimmed, activeSkillId, null, effectiveMode, effectiveSwarmMode, contextsSnapshot);
+    chat.sendStreamMessage(targetSessionId, promptWithCommands, activeSkillId, null, effectiveMode, effectiveSwarmMode, contextsSnapshot);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -349,7 +353,7 @@ export function ChatInputBar({
           <SteeringQueueDrawer sessionId={sessionId} onFillText={(val) => { setText(val); adjustHeight(); }} />
           <div className={`w-full rounded-modal border bg-surface transition-colors relative ${currentRunMode === "plan" ? "border-accent/60 focus-within:border-accent" : "border-strong focus-within:border-accent/60"}`}>
             {mentionOpen && (
-              <SkillMentionDropdown query={mentionQuery} selectedIndex={mentionIndex} onSelect={handleSelectMention} onClose={closeMention} setSelectedIndex={setMentionIndex} extraOptions={extraMentionOptions} sessionId={effectiveSessionId} projectId={targetProjectId} drilldownKind={drilldownKind} onExitDrilldown={() => setDrilldownKind(null)} onVisibleOptionsChange={setVisibleMentions} />
+              <SkillMentionDropdown query={mentionQuery} selectedIndex={mentionIndex} onSelect={handleSelectMention} onClose={closeMention} setSelectedIndex={setMentionIndex} extraOptions={extraMentionOptions} sessionId={effectiveSessionId} projectId={targetProjectId} triggerChar={mentionTriggerChar} drilldownKind={drilldownKind} onExitDrilldown={() => setDrilldownKind(null)} onVisibleOptionsChange={setVisibleMentions} />
             )}
             <RunningTasksBanner sessionId={sessionId} />
             <div className="p-3">
@@ -362,7 +366,7 @@ export function ChatInputBar({
                 onCompositionStart={() => { isComposingRef.current = true; }}
                 onCompositionEnd={() => { setTimeout(() => { isComposingRef.current = false; }, 60); }}
                 onKeyDown={handleKeyDown}
-                placeholder={mounted && !isModelConfigured ? "未配置模型，请点击右下角“未配置模型”完成配置" : targetProjectId && isProjectFolderMissing ? "当前项目未关联本地文件夹，关联后方可开始对话" : targetProjectId && localStatus === "NEED_PERMISSION" ? "请先点击上方授权访问关联文件夹后开始对话" : isStreaming ? "助手正在执行... 可随时输入排队指令，或在上方队列点击“引导”立即转向" : currentRunMode === "plan" ? "已启用 @plan 规划模式：描述需求，将先只读分析并产出待审批方案..." : "描述你的需求或任务，输入 @ 召唤文件、终端、模式或技能（Enter 发送）"}
+                placeholder={mounted && !isModelConfigured ? "未配置模型，请点击右下角“未配置模型”完成配置" : targetProjectId && isProjectFolderMissing ? "当前项目未关联本地文件夹，关联后方可开始对话" : targetProjectId && localStatus === "NEED_PERMISSION" ? "请先点击上方授权访问关联文件夹后开始对话" : isStreaming ? "助手正在执行... 可随时输入排队指令，或在上方队列点击“引导”立即转向" : currentRunMode === "plan" ? "已启用 /plan 规划模式：描述需求，将先只读分析并产出待审批方案..." : currentSwarmMode ? "已启用 /swarm 并行协同：描述需求，将自动拆解多智能体并行执行..." : "描述你的需求或任务，输入 / 切换协作模式，@ 召唤文件、终端或技能（Enter 发送）"}
                 className="w-full min-h-[38px] max-h-[260px] bg-transparent text-prose text-fg-primary placeholder:text-fg-muted outline-none resize-none leading-relaxed px-2 py-1 font-sans scrollbar-thin"
               />
               <ComposerToolbar sessionScopeKey={sessionScopeKey} mounted={mounted} mentionOpen={mentionOpen} currentRunMode={currentRunMode} hasActiveContext={Boolean(selectedSkill) || attachedContexts.length > 0} onToggleMention={handleTriggerMentionButton} isModelConfigured={isModelConfigured} isStreaming={isStreaming} hasText={text.trim().length > 0} hasPendingConfirmation={hasPendingConfirmation} onStopGeneration={() => effectiveSessionId && void chatActions.stopGeneration(effectiveSessionId)} onSend={() => void handleSend()} />

@@ -1,15 +1,16 @@
 "use client";
 
 import React, { useCallback, useEffect } from "react";
-import { useRouter } from "next/navigation";
+import { useRouter, usePathname } from "next/navigation";
 import { X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import { useSessionStore } from "@/stores/useSessionStore";
+import { useSessionStore, navigateToSession } from "@/stores/useSessionStore";
 import { useChatStore } from "@/stores/useChatStore";
 import { Button, IconButton } from "@/components/ui";
 
 export function StopAndArchiveModal() {
   const router = useRouter();
+  const pathname = usePathname();
   const {
     stopAndArchiveModalSessionId,
     closeStopAndArchiveModal,
@@ -62,11 +63,7 @@ export function StopAndArchiveModal() {
 
     // 3. 路由重定向
     if (isCurrentActive) {
-      if (nextActiveId) {
-        router.push(`/chat/${nextActiveId}`);
-      } else {
-        router.push("/chat");
-      }
+      navigateToSession(router, nextActiveId, pathname);
     }
 
     // 4. 展示顶部撤销 Toast
@@ -79,6 +76,7 @@ export function StopAndArchiveModal() {
     archiveSession,
     closeStopAndArchiveModal,
     router,
+    pathname,
     showArchiveToast,
   ]);
 

@@ -140,7 +140,7 @@ export function ComposerToolbar({
               ? "bg-active text-fg-primary"
               : "text-fg-secondary hover:text-fg-primary hover:bg-hover"
           }`}
-          title="输入 @ 召唤上下文、规划模式或技能"
+          title="输入 @ 召唤上下文或技能，输入 / 切换协作模式"
         >
           <AtSign className="w-3.5 h-3.5 stroke-[2]" />
           <span className="hidden sm:inline text-2xs">上下文</span>
@@ -282,7 +282,7 @@ export function ComposerToolbar({
             <span suppressHydrationWarning className="font-medium">
               {modelDisplayName}
             </span>
-            <span className="px-1.5 py-0.5 rounded-ctrl bg-panel border border-hairline text-2xs font-mono text-fg-secondary">
+            <span className="px-1.5 py-0.5 rounded-ctrl bg-panel border border-hairline text-2xs font-sans text-fg-secondary">
               思考·{effortLabel}
             </span>
             <ChevronDown className="w-3 h-3 text-fg-muted" />
@@ -327,7 +327,7 @@ export function ComposerToolbar({
                     ? "发送新指令并替换当前确认"
                     : "加入排队队列"
                   : currentRunMode === "plan"
-                  ? "以 @plan 规划模式发送"
+                  ? "以 /plan 规划模式发送"
                   : "发送 (Enter)"
               }
             >

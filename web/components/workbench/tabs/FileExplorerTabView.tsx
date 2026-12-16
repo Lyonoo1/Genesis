@@ -4,7 +4,11 @@ import React, { useState, useMemo, useCallback, useEffect, useRef } from "react"
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import {
+  AlertCircle,
   FileCode,
+  Folder,
+  Loader2,
+  RotateCcw,
   Search,
   X,
   HardDrive,
@@ -19,6 +23,7 @@ import { useCanvasStore } from "@/stores/useCanvasStore";
 import { DiffFileItem, useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { useLocalWorkspace } from "@/hooks/useLocalWorkspace";
 import { isElectronDesktop } from "@/lib/env";
+import { getAuthToken } from "@/lib/api/client";
 
 const EMPTY_DIFF_FILES: DiffFileItem[] = [];
 import { useSessionStore } from "@/stores/useSessionStore";
@@ -41,6 +46,24 @@ interface FileExplorerTabViewProps {
   onSelectFile: (filePath: string, content?: string, name?: string) => void;
 }
 
+
+function formatFileLoadError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || "");
+  const lower = raw.toLowerCase();
+  if (lower.includes("404") || lower.includes("notfound") || lower.includes("不存在")) {
+    return "文件不存在或已被移动/删除";
+  }
+  if (lower.includes("403") || lower.includes("notallowed") || lower.includes("permission") || lower.includes("无权") || lower.includes("禁止")) {
+    return "无权读取该文件（可能超出工作区范围或未授予目录权限）";
+  }
+  if (lower.includes("400") || lower.includes("目录而不是文件")) {
+    return "目标路径是目录，无法作为文件打开";
+  }
+  if (lower.includes("timeout") || lower.includes("abort") || lower.includes("超时")) {
+    return "读取文件超时，请检查网络连接或本地 Bridge 状态后重试";
+  }
+  return raw || "无法读取文件内容，请检查工作区连接后重试";
+}
 
 // 文件类型徽章小图标
 function getFileLanguageBadge(name: string) {
@@ -212,12 +235,27 @@ export function FileExplorerTabView({
   const [serverBound, setServerBound] = useState<boolean>(false);
   const [isServerBridge, setIsServerBridge] = useState<boolean>(false);
   const [isLoadingServerTree, setIsLoadingServerTree] = useState(false);
+  const [loadingFilePath, setLoadingFilePath] = useState<string | null>(null);
+  const [fileLoadError, setFileLoadError] = useState<{
+    path: string;
+    message: string;
+  } | null>(null);
+  const fileLoadSeqRef = useRef(0);
 
   const applyServerTreeResponse = useCallback(
-    (res: Awaited<ReturnType<typeof fetchWorkspaceTreeApi>> | null | undefined) => {
+    (
+      res: Awaited<ReturnType<typeof fetchWorkspaceTreeApi>> | null | undefined,
+      hasActiveContext: boolean
+    ) => {
       const bound = res?.bound !== false;
       setServerBound(bound);
       setIsServerBridge(Boolean(res?.is_bridge));
+      // 未绑定工作区且当前无活跃会话/项目时，绝不展示残留沙箱目录树，呈现干净空态引导绑定
+      if (!bound && !hasActiveContext) {
+        setServerTree([]);
+        setServerWorkspaceName("");
+        return;
+      }
       if (res?.success && Array.isArray(res.tree)) {
         setServerTree(res.tree);
         setServerWorkspaceName(res.name || "");
@@ -233,8 +271,23 @@ export function FileExplorerTabView({
   useEffect(() => {
     let isCancelled = false;
 
-    // Web 端浏览器已授权本地目录句柄时，无需回退请求服务端树
-    if (!isDesktopEnv && localStatus === "CONNECTED") {
+    // 登录态未就绪时不发起拉取，避免首次登录触发无效目录请求或 401
+    if (!getAuthToken()) {
+      setServerTree([]);
+      setServerWorkspaceName("");
+      setServerBound(false);
+      setIsServerBridge(false);
+      setIsLoadingServerTree(false);
+      return;
+    }
+
+    // Web 端等待本地目录句柄探测完成，且在已连接或待重新授权态下不覆盖为无关服务端树
+    if (
+      !isDesktopEnv &&
+      (localStatus === "LOADING" ||
+        localStatus === "CONNECTED" ||
+        localStatus === "NEED_PERMISSION")
+    ) {
       setServerTree([]);
       setServerWorkspaceName("");
       setServerBound(false);
@@ -249,11 +302,12 @@ export function FileExplorerTabView({
       return;
     }
 
+    const hasActiveContext = Boolean(activeSession?.id || resolvedProjectId);
     setIsLoadingServerTree(true);
     fetchWorkspaceTreeApi(activeSession?.id, resolvedProjectId)
       .then((res) => {
         if (!isCancelled) {
-          applyServerTreeResponse(res);
+          applyServerTreeResponse(res, hasActiveContext);
         }
       })
       .catch((e) => {
@@ -299,7 +353,19 @@ export function FileExplorerTabView({
     return sid === s.activeSessionId ? s.allDiffFiles || EMPTY_DIFF_FILES : EMPTY_DIFF_FILES;
   });
 
-  const activeArtifact = activeArtifactId ? artifacts[activeArtifactId] : null;
+  // 优先按当前 Tab 的 selectedFilePath 精确匹配画布文档，避免多 Tab/切换时错位
+  const activeArtifact = useMemo(() => {
+    if (selectedFilePath) {
+      return (
+        artifacts[selectedFilePath] ||
+        Object.values(artifacts).find(
+          (a) => a.filePath === selectedFilePath || a.id === selectedFilePath
+        ) ||
+        null
+      );
+    }
+    return activeArtifactId ? artifacts[activeArtifactId] || null : null;
+  }, [selectedFilePath, artifacts, activeArtifactId]);
 
   // 检测当前是否为 Markdown 文档
   const currentFilePath = selectedFilePath || activeArtifact?.filePath || activeArtifact?.title || "";
@@ -332,10 +398,11 @@ export function FileExplorerTabView({
       const detail = (ev as CustomEvent<{ path?: string; reverted?: boolean }>)?.detail;
 
       // 1. 若非 Web 本地直连，同步刷新服务端目录树
-      if (isDesktopEnv || localStatus !== "CONNECTED") {
+      if (getAuthToken() && (isDesktopEnv || localStatus !== "CONNECTED")) {
+        const hasActiveContext = Boolean(activeSession?.id || resolvedProjectId);
         fetchWorkspaceTreeApi(activeSession?.id, resolvedProjectId)
           .then((res) => {
-            applyServerTreeResponse(res);
+            applyServerTreeResponse(res, hasActiveContext);
           })
           .catch(() => {});
       }
@@ -353,7 +420,8 @@ export function FileExplorerTabView({
       }
 
       try {
-        if (localStatus === "CONNECTED") {
+        let refreshed = false;
+        if (!isDesktopEnv && localStatus === "CONNECTED") {
           const { getDirectoryHandle, readLocalFile } = await import(
             "@/lib/workspace/localWorkspaceManager"
           );
@@ -366,9 +434,11 @@ export function FileExplorerTabView({
             const res = await readLocalFile(handle, targetPath);
             if (res.content !== undefined) {
               updateCurrentContent(res.content);
+              refreshed = true;
             }
           }
-        } else {
+        }
+        if (!refreshed && getAuthToken()) {
           const sRes = await fetchWorkspaceFileApi(
             targetPath,
             activeSession?.id,
@@ -404,56 +474,111 @@ export function FileExplorerTabView({
     await saveToLocalDisk(resolvedProjectId);
   }, [activeArtifact, saveToLocalDisk, resolvedProjectId]);
 
-  // 读取并打开选中的文件 (支持本地句柄与服务端双模)
+  // 读取并打开选中的文件 (支持 Web 本地句柄与桌面端/服务端双模 + 并发竞态隔离 + 错误提示与重试)
   const handleSelectFileItem = useCallback(
-    async (filePath: string) => {
+    async (rawFilePath: string) => {
+      const filePath = (rawFilePath || "").trim();
+      if (!filePath) return;
+
+      const seq = ++fileLoadSeqRef.current;
       let content = "";
       let name = filePath.split("/").pop() || "";
+      let loaded = false;
+      let lastError: unknown = null;
 
-      // 1. 优先从已有 artifacts 提取内容作为保底
-      const existingArt = Object.values(artifacts).find(
-        (a) => a.filePath === filePath || a.title === name || a.id === filePath
-      );
-      if (existingArt && existingArt.currentContent) {
-        content = existingArt.currentContent;
-      }
+      setLoadingFilePath(filePath);
+      setFileLoadError(null);
 
-      // 2. 本地文件系统已连接时，尝试读取磁盘最新真实文件
-      if (localStatus === "CONNECTED") {
-        try {
-          const { getDirectoryHandle, readLocalFile } = await import("@/lib/workspace/localWorkspaceManager");
-          const targetKey = resolvedProjectId || "genesis-default-workspace";
-          let handle = await getDirectoryHandle(targetKey);
-          if (!handle && targetKey !== "genesis-default-workspace") {
-            handle = await getDirectoryHandle("genesis-default-workspace");
-          }
-          if (handle) {
-            const res = await readLocalFile(handle, filePath);
-            if (res.content !== undefined) {
-              content = res.content;
+      // 1. 精确匹配已有缓存 artifact 作为离线/容错保底（严禁仅按文件名模糊匹配避免同名文件串线）
+      const existingArt =
+        artifacts[filePath] ||
+        Object.values(artifacts).find(
+          (a) => a.filePath === filePath || a.id === filePath
+        );
+
+      try {
+        // 2. Web 端本地目录句柄已连接时，优先从浏览器 File System Access API 读取磁盘最新内容
+        let readViaBrowserHandle = false;
+        if (!isDesktopEnv && localStatus === "CONNECTED") {
+          try {
+            const { getDirectoryHandle, readLocalFile } = await import(
+              "@/lib/workspace/localWorkspaceManager"
+            );
+            const targetKey = resolvedProjectId || "genesis-default-workspace";
+            let handle = await getDirectoryHandle(targetKey);
+            if (!handle && targetKey !== "genesis-default-workspace") {
+              handle = await getDirectoryHandle("genesis-default-workspace");
             }
-            if (res.name) {
-              name = res.name;
+            if (handle) {
+              readViaBrowserHandle = true;
+              const res = await readLocalFile(handle, filePath);
+              if (res.content !== undefined) {
+                content = res.content;
+                loaded = true;
+              }
+              if (res.name) {
+                name = res.name;
+              }
             }
+          } catch (e) {
+            lastError = e;
+            console.warn("读取本地文件失败:", e);
           }
-        } catch (e) {
-          console.warn("读取本地文件失败，使用已有缓存:", e);
         }
-      } else {
-        // 3. 本地未连接时，从服务端工作区读取真实文件内容
-        try {
-          const sRes = await fetchWorkspaceFileApi(filePath, activeSession?.id, resolvedProjectId);
-          if (sRes?.success && sRes.content !== undefined) {
-            content = sRes.content;
-            if (sRes.name) name = sRes.name;
+
+        // 3. 桌面端（无浏览器句柄）、Bridge 或服务端工作区模式：从后端 API 读取真实文件内容
+        if (!loaded && !readViaBrowserHandle) {
+          try {
+            const sRes = await fetchWorkspaceFileApi(
+              filePath,
+              activeSession?.id,
+              resolvedProjectId
+            );
+            if (sRes?.success && sRes.content !== undefined) {
+              content = sRes.content;
+              loaded = true;
+              if (sRes.name) name = sRes.name;
+            } else {
+              lastError = new Error("服务端未返回有效文件内容");
+            }
+          } catch (e) {
+            lastError = e;
+            console.debug("从服务端读取文件失败:", e);
           }
-        } catch (e) {
-          console.debug("从服务端读取文件失败，使用已有缓存:", e);
+        }
+
+        // 竞态防线：快速切换文件时丢弃已过期的旧请求结果
+        if (fileLoadSeqRef.current !== seq) return;
+
+        if (!loaded) {
+          if (existingArt && existingArt.currentContent !== undefined && existingArt.currentContent.length > 0) {
+            content = existingArt.currentContent;
+            loaded = true;
+          } else {
+            setFileLoadError({
+              path: filePath,
+              message: formatFileLoadError(lastError),
+            });
+            return;
+          }
+        }
+
+        setFileLoadError(null);
+        onSelectFile(filePath, content, name);
+      } finally {
+        if (fileLoadSeqRef.current === seq) {
+          setLoadingFilePath(null);
         }
       }
-      onSelectFile(filePath, content, name);
     },
-    [artifacts, localStatus, resolvedProjectId, activeSession?.id, onSelectFile]
+    [
+      artifacts,
+      isDesktopEnv,
+      localStatus,
+      resolvedProjectId,
+      activeSession?.id,
+      onSelectFile,
+    ]
   );
 
   // 自动回填兜底：当 CommandPaletteModal 或外部切换 selectedFilePath 且画布内容为空时自动拉取文件内容
@@ -461,15 +586,21 @@ export function FileExplorerTabView({
   useEffect(() => {
     if (!selectedFilePath) {
       autoLoadedPathRef.current = null;
+      setFileLoadError(null);
       return;
     }
     if (!isDesktopEnv && localStatus === "LOADING") {
       return;
     }
+    if (fileLoadError && fileLoadError.path === selectedFilePath) {
+      return;
+    }
     const loadKey = `${localStatus}:${selectedFilePath}`;
-    const matchingArtifact = Object.values(artifacts).find(
-      (a) => a.filePath === selectedFilePath || a.id === selectedFilePath
-    );
+    const matchingArtifact =
+      artifacts[selectedFilePath] ||
+      Object.values(artifacts).find(
+        (a) => a.filePath === selectedFilePath || a.id === selectedFilePath
+      );
     const hasContent = Boolean(
       matchingArtifact && matchingArtifact.currentContent && matchingArtifact.currentContent.length > 0
     );
@@ -478,7 +609,14 @@ export function FileExplorerTabView({
     }
     autoLoadedPathRef.current = loadKey;
     void handleSelectFileItem(selectedFilePath);
-  }, [selectedFilePath, artifacts, handleSelectFileItem, isDesktopEnv, localStatus]);
+  }, [
+    selectedFilePath,
+    artifacts,
+    handleSelectFileItem,
+    isDesktopEnv,
+    localStatus,
+    fileLoadError,
+  ]);
 
   // 左右拖拽调整文件树宽度
   const handleTreeResizeStart = (e: React.MouseEvent) => {
@@ -511,8 +649,10 @@ export function FileExplorerTabView({
     if (serverTree.length > 0) {
       return serverTree;
     }
-    // 未挂载本地文件夹且无服务端文件时，自动由 artifacts 合成树状层级，保障面包屑与树永远可用
-    const arts = Object.values(artifacts);
+    // 未挂载本地文件夹且无服务端文件时，仅基于当前会话的 artifacts 合成树状层级，避免登录时展示跨会话/跨账号残留目录
+    const arts = Object.values(artifacts).filter((a) =>
+      activeSessionId ? a.sessionId === activeSessionId : false
+    );
     if (arts.length === 0) return [];
 
     const rootNodes: WorkspaceFileNode[] = [];
@@ -551,7 +691,7 @@ export function FileExplorerTabView({
       }
     }
     return rootNodes;
-  }, [localStatus, fileTree, serverTree, artifacts]);
+  }, [localStatus, fileTree, serverTree, artifacts, activeSessionId]);
 
   // 过滤树节点
   const filteredTree = useMemo(() => {
@@ -628,7 +768,46 @@ export function FileExplorerTabView({
       <div className="flex-1 flex min-h-0 overflow-hidden relative">
         {/* 2.1 左侧代码预览区 (Monaco Code Editor 或 Markdown 富文本预览) */}
         <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden bg-[#161618]">
-          {activeArtifact?.currentContent !== undefined ? (
+          {loadingFilePath &&
+          (!activeArtifact || activeArtifact.filePath !== loadingFilePath) ? (
+            <div className="flex-1 flex flex-col items-center justify-center p-6 text-center select-none bg-[#161618] gap-2.5">
+              <Loader2 className="w-5 h-5 text-blue-400 animate-spin" />
+              <div className="text-xs text-[#D4D4D8] font-medium">正在读取文件...</div>
+              <div className="text-[11px] text-[#71717A] font-mono max-w-sm truncate">
+                {loadingFilePath}
+              </div>
+            </div>
+          ) : fileLoadError ? (
+            <div className="flex-1 flex flex-col items-center justify-center p-6 text-center select-none bg-[#161618]">
+              <div className="w-12 h-12 rounded-2xl bg-rose-500/10 border border-rose-500/20 flex items-center justify-center text-rose-400 mb-3">
+                <AlertCircle className="w-6 h-6 stroke-[1.8]" />
+              </div>
+              <h3 className="text-sm font-semibold text-white mb-1">无法打开文件</h3>
+              <p className="text-[11px] text-[#A1A1AA] font-mono max-w-sm truncate mb-1.5">
+                {fileLoadError.path}
+              </p>
+              <p className="text-xs text-[#71717A] max-w-xs mb-4 leading-relaxed">
+                {fileLoadError.message}
+              </p>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleSelectFileItem(fileLoadError.path)}
+                  className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 text-xs text-white rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer shadow-sm font-medium"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>重试读取</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFileLoadError(null)}
+                  className="px-3 py-1.5 bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs text-zinc-200 rounded-lg transition-colors cursor-pointer"
+                >
+                  关闭提示
+                </button>
+              </div>
+            </div>
+          ) : activeArtifact?.currentContent !== undefined ? (
             isMarkdown && viewMode === "preview" ? (
               <div className="flex-1 h-full overflow-y-auto px-8 py-6 bg-[#161618] scrollbar-thin select-text">
                 <div className="max-w-3xl mx-auto">
@@ -637,7 +816,6 @@ export function FileExplorerTabView({
               </div>
             ) : (
               <MonacoCodeEditor
-                key={activeArtifact.id || selectedFilePath || "code"}
                 value={activeArtifact.currentContent}
                 language={activeArtifact.language || "typescript"}
                 filePath={currentFilePath}
@@ -787,16 +965,30 @@ export function FileExplorerTabView({
                 </div>
               ) : effectiveFileTree.length > 0 ? (
                 filterQuery ? (
-                  filteredTree.map((item) => (
-                    <div
-                      key={item.path}
-                      onClick={() => handleSelectFileItem(item.path)}
-                      className="flex items-center gap-1.5 py-1 px-2 rounded-md hover:bg-white/[0.08] cursor-pointer text-xs font-mono"
-                    >
-                      {getFileLanguageBadge(item.name)}
-                      <span className="truncate text-[#D4D4D8]">{item.name}</span>
-                    </div>
-                  ))
+                  filteredTree.map((item) => {
+                    const isDir = item.kind === "directory";
+                    return (
+                      <div
+                        key={item.path}
+                        onClick={() => {
+                          if (isDir) {
+                            setFilterQuery("");
+                          } else {
+                            handleSelectFileItem(item.path);
+                          }
+                        }}
+                        className="flex items-center gap-1.5 py-1 px-2 rounded-md hover:bg-white/[0.08] cursor-pointer text-xs font-mono"
+                        title={item.path}
+                      >
+                        {isDir ? (
+                          <Folder className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
+                        ) : (
+                          getFileLanguageBadge(item.name)
+                        )}
+                        <span className="truncate text-[#D4D4D8]">{item.name}</span>
+                      </div>
+                    );
+                  })
                 ) : (
                   effectiveFileTree.map((node) => (
                     <FileTreeNodeItem

@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import {
   Bot,
   Compass,
+  Copy,
   FileCode,
   Folder,
   GitCompareArrows,
@@ -24,7 +25,7 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { Badge, Kbd } from "@/components/ui";
-import { useSessionStore } from "@/stores/useSessionStore";
+import { useSessionStore, navigateToSession } from "@/stores/useSessionStore";
 import { useUIStore } from "@/stores/useUIStore";
 import {
   useWorkbenchStore,
@@ -48,6 +49,7 @@ import {
 } from "@/lib/workspace/localWorkspaceManager";
 import { pickFolder } from "@/lib/workspace/pickFolder";
 import { isElectronDesktop } from "@/lib/env";
+import { copyToClipboard } from "@/lib/clipboard";
 import type { Session } from "@/types";
 
 type PaletteScope = "all" | "files";
@@ -74,7 +76,6 @@ export function CommandPaletteModal() {
     projects,
     activeSessionId,
     activeProjectId,
-    setActiveSessionId,
     setActiveProjectId,
     startNewChat,
     updateProject,
@@ -87,7 +88,6 @@ export function CommandPaletteModal() {
       projects: s.projects,
       activeSessionId: s.activeSessionId,
       activeProjectId: s.activeProjectId,
-      setActiveSessionId: s.setActiveSessionId,
       setActiveProjectId: s.setActiveProjectId,
       startNewChat: s.startNewChat,
       updateProject: s.updateProject,
@@ -315,11 +315,10 @@ export function CommandPaletteModal() {
       if (session.project_id) {
         setActiveProjectId(session.project_id);
       }
-      setActiveSessionId(session.id);
       closeHistoryModal();
-      router.push(`/chat/${session.id}`);
+      navigateToSession(router, session.id);
     },
-    [closeHistoryModal, router, setActiveProjectId, setActiveSessionId]
+    [closeHistoryModal, router, setActiveProjectId]
   );
 
   const matchedSessions = useMemo(() => {
@@ -586,6 +585,18 @@ export function CommandPaletteModal() {
             }
           }
           router.push("/chat");
+        },
+      },
+      {
+        id: "quick-copy-session-id",
+        group: "快捷操作",
+        title: "复制当前会话 ID",
+        subtitle: activeSessionId ?? "当前为草稿会话，暂无会话 ID",
+        icon: <Copy className="w-3.5 h-3.5 text-fg-secondary shrink-0" />,
+        run: async () => {
+          if (!activeSessionId) return;
+          await copyToClipboard(activeSessionId);
+          closeHistoryModal();
         },
       },
     ];

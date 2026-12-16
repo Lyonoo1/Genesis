@@ -81,9 +81,14 @@ export default function MainLayout({
     };
   }, []);
 
-  const currentSessionId = pathname.startsWith("/chat/")
-    ? pathname.replace("/chat/", "")
-    : activeSessionId;
+  const pathSessionId = pathname.startsWith("/chat/")
+    ? pathname.slice("/chat/".length).split("/")[0] || null
+    : null;
+  const currentSessionId =
+    isElectronDesktop() || !pathSessionId || pathSessionId === "default"
+      ? activeSessionId ||
+        (pathSessionId && pathSessionId !== "default" ? pathSessionId : null)
+      : pathSessionId;
 
   const activeSession = (sessions || []).find(
     (s) => s && s.id === currentSessionId && !s.is_archived

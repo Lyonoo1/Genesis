@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useCallback, useRef } from "react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useShallow } from "zustand/react/shallow";
 import type { AttachedContextItem, Message } from "@/types";
 import { MessageList } from "./MessageList";
@@ -13,7 +13,7 @@ import { TodoProgressBar } from "./TodoProgressBar";
 import { LiveFocusBar } from "./LiveFocusBar";
 import { useStickyScroll } from "@/hooks/useStickyScroll";
 import { useChatStore } from "@/stores/useChatStore";
-import { useSessionStore } from "@/stores/useSessionStore";
+import { useSessionStore, navigateToSession } from "@/stores/useSessionStore";
 
 interface MessageContainerProps {
   sessionId?: string | null;
@@ -23,6 +23,7 @@ const EMPTY_MESSAGES: Message[] = [];
 
 export function MessageContainer({ sessionId }: MessageContainerProps) {
   const router = useRouter();
+  const pathname = usePathname();
   const [prefilledPrompt, setPrefilledPrompt] = React.useState("");
 
   const [localSessionId, setLocalSessionId] = React.useState(sessionId);
@@ -41,11 +42,10 @@ export function MessageContainer({ sessionId }: MessageContainerProps) {
       fetchMessages: s.fetchMessages,
     }))
   );
-  const { activeProjectId, createSession, setActiveSessionId } = useSessionStore(
+  const { activeProjectId, createSession } = useSessionStore(
     useShallow((s) => ({
       activeProjectId: s.activeProjectId,
       createSession: s.createSession,
-      setActiveSessionId: s.setActiveSessionId,
     }))
   );
 
@@ -194,22 +194,16 @@ export function MessageContainer({ sessionId }: MessageContainerProps) {
         );
         targetId = newSession.id;
         if (effectiveContexts.length > 0) {
-          for (const item of effectiveContexts) {
-            chatState.addAttachedContext(item, targetId);
-          }
           chatState.clearAttachedContexts("draft");
         }
         if (effectiveSwarmMode) {
-          chatState.setSwarmMode(true, targetId);
           chatState.setSwarmMode(false, "draft");
         }
         if (effectiveMode === "plan") {
-          chatState.setRunMode("plan", targetId);
           chatState.setRunMode("act", "draft");
         }
         setLocalSessionId(targetId);
-        setActiveSessionId(targetId);
-        router.push(`/chat/${targetId}`);
+        navigateToSession(router, targetId, pathname);
       }
       scrollToBottom(false);
       sendStreamMessage(
@@ -227,10 +221,10 @@ export function MessageContainer({ sessionId }: MessageContainerProps) {
       activeId,
       activeProjectId,
       createSession,
+      pathname,
       router,
       scrollToBottom,
       sendStreamMessage,
-      setActiveSessionId,
     ]
   );
 

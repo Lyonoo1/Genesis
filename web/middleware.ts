@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { jwtVerify } from "jose";
 
+let hasLoggedMissingJwtSecret = false;
+
 /**
  * 校验 JWT 签名 + 过期时间（Edge Runtime 兼容）
  * 严格使用环境变量中配置的密钥进行 HMAC-SHA256 签名验证，彻底禁止无验签降级或硬编码默认密钥。
@@ -15,6 +17,12 @@ async function verifyJwt(token: string): Promise<boolean> {
     .filter((s) => s.length >= 16 && !s.includes("placeholder"));
 
   if (secrets.length === 0) {
+    if (!hasLoggedMissingJwtSecret) {
+      hasLoggedMissingJwtSecret = true;
+      console.error(
+        "[Genesis Middleware] 缺失有效的 JWT_SECRET 或 SUPABASE_JWT_SECRET（长度需 >= 16），所有受保护路由将被重定向至 /login。请确保 web 运行环境与 api 配置了相同的 JWT_SECRET。"
+      );
+    }
     return false;
   }
 

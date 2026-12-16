@@ -52,6 +52,24 @@ export {
   sanitizeWorkbenchForPersist,
 } from "./workbench/helpers";
 
+const WORKBENCH_OWNER_KEY = "genesis-workbench-owner-uid";
+
+function getCurrentAuthUserId(): string | null {
+  if (typeof window === "undefined") return null;
+  const token = localStorage.getItem("genesis_auth_token");
+  if (!token) return null;
+  try {
+    const parts = token.split(".");
+    if (parts.length === 3) {
+      const payload = JSON.parse(
+        atob(parts[1].replace(/-/g, "+").replace(/_/g, "/"))
+      );
+      return typeof payload?.sub === "string" && payload.sub ? payload.sub : null;
+    }
+  } catch {}
+  return null;
+}
+
 export const useWorkbenchStore = create<WorkbenchState>()(
   persist(
     (set, get) => {
@@ -95,9 +113,36 @@ export const useWorkbenchStore = create<WorkbenchState>()(
     },
     {
       name: "genesis-workbench-tabs-state",
-      partialize: (state) => sanitizeWorkbenchForPersist(state),
+      partialize: (state) => {
+        if (typeof window !== "undefined") {
+          try {
+            const uid = getCurrentAuthUserId();
+            if (uid) {
+              localStorage.setItem(WORKBENCH_OWNER_KEY, uid);
+            }
+          } catch {}
+        }
+        return sanitizeWorkbenchForPersist(state);
+      },
       onRehydrateStorage: () => (state) => {
         if (!state) return;
+
+        // 账号隔离防线：若当前登录用户与持久化工作台归属用户不一致，立即丢弃残留工作台状态
+        if (typeof window !== "undefined") {
+          try {
+            const currentUid = getCurrentAuthUserId();
+            const storedOwnerUid = localStorage.getItem(WORKBENCH_OWNER_KEY);
+            if (currentUid && storedOwnerUid && currentUid !== storedOwnerUid) {
+              localStorage.setItem(WORKBENCH_OWNER_KEY, currentUid);
+              useWorkbenchStore.getState().resetWorkbenchStore();
+              return;
+            }
+            if (currentUid && !storedOwnerUid) {
+              localStorage.setItem(WORKBENCH_OWNER_KEY, currentUid);
+            }
+          } catch {}
+        }
+
         const targetId = state.activeSessionId || DEFAULT_INITIAL_SESSION;
         let map = state.workbenchBySession || {};
 

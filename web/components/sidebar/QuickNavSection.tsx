@@ -4,7 +4,7 @@ import React from "react";
 import { useRouter, usePathname } from "next/navigation";
 import { SquarePen, AtSign, Plus } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import { useSessionStore } from "@/stores/useSessionStore";
+import { useSessionStore, navigateToSession } from "@/stores/useSessionStore";
 
 export function QuickNavSection() {
   const router = useRouter();
@@ -23,7 +23,7 @@ export function QuickNavSection() {
     setActiveProjectId(null);
     const newSession = await createSession("新对话");
     if (newSession?.id) {
-      router.push(`/chat/${newSession.id}`);
+      navigateToSession(router, newSession.id, pathname);
     }
   };
 

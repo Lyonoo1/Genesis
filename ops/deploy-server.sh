@@ -127,6 +127,65 @@ check_swap_guard() {
   fi
 }
 
+read_env_value() {
+  local env_file="$1"
+  local key="$2"
+  local raw=""
+  if [ -r "$env_file" ]; then
+    raw="$(grep -E "^[[:space:]]*${key}=" "$env_file" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+  elif [ -n "$SUDO" ] && $SUDO test -f "$env_file"; then
+    raw="$($SUDO grep -E "^[[:space:]]*${key}=" "$env_file" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+  fi
+  raw="${raw//$'\r'/}"
+  # 去除首尾空白与成对引号（兼容 GNU/BSD sed）
+  raw="$(printf '%s' "$raw" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+  case "$raw" in
+    \"*\") raw="${raw#\"}"; raw="${raw%\"}" ;;
+    \'*\') raw="${raw#\'}"; raw="${raw%\'}" ;;
+  esac
+  printf '%s' "$raw"
+}
+
+sync_web_runtime_env() {
+  local api_env="$APP_DIR/api/.env"
+  local web_runtime_env="$APP_DIR/web/.env.runtime"
+  local default_weak="genesis-standalone-secret-key-at-least-32chars"
+
+  local jwt_secret
+  jwt_secret="$(read_env_value "$api_env" "JWT_SECRET")"
+  if [ -z "$jwt_secret" ] || [ "$jwt_secret" = "$default_weak" ] || [ "${#jwt_secret}" -lt 32 ]; then
+    echo "❌ 生产环境强校验失败：$api_env 中的 JWT_SECRET 缺失、过短（<32 字节）或为默认弱密钥"
+    echo "💡 请先生成并写入强随机密钥后再发版："
+    echo "   JWT_SECRET=\$(openssl rand -hex 32)"
+    exit 1
+  fi
+
+  local supabase_jwt_secret
+  supabase_jwt_secret="$(read_env_value "$api_env" "SUPABASE_JWT_SECRET")"
+
+  local content="JWT_SECRET=${jwt_secret}"$'\n'
+  if [ -n "$supabase_jwt_secret" ] && [[ "$supabase_jwt_secret" != *placeholder* ]] && [ "${#supabase_jwt_secret}" -ge 16 ]; then
+    content="${content}SUPABASE_JWT_SECRET=${supabase_jwt_secret}"$'\n'
+  fi
+
+  # 仅在文件缺失或内容变化时原子更新，确保最小权限（不透传 LLM/DB 等后端密钥）
+  local existing=""
+  if [ -r "$web_runtime_env" ]; then
+    existing="$(cat "$web_runtime_env" 2>/dev/null || true)"
+  elif [ -n "$SUDO" ] && $SUDO test -f "$web_runtime_env"; then
+    existing="$($SUDO cat "$web_runtime_env" 2>/dev/null || true)"
+  fi
+
+  if [ "${existing}"$'\n' != "$content" ] && [ "$existing" != "$content" ]; then
+    local tmp_file="${web_runtime_env}.tmp.$$"
+    umask 077
+    printf '%s' "$content" > "$tmp_file"
+    chmod 600 "$tmp_file"
+    mv -f "$tmp_file" "$web_runtime_env"
+    echo "🔑 已从 api/.env 最小权限同步 JWT_SECRET 到 web/.env.runtime"
+  fi
+}
+
 resolve_env_config() {
   if [ ! -d "$APP_DIR" ]; then
     echo "❌ 代码目录不存在: $APP_DIR"
@@ -146,6 +205,8 @@ resolve_env_config() {
     fi
     exit 1
   fi
+
+  sync_web_runtime_env
 
   local raw_port=""
   if [ -f "$root_env" ]; then

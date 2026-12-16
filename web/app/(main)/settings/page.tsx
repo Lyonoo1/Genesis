@@ -237,19 +237,24 @@ function SettingsContent() {
       </aside>
 
       {/* 2. 右侧主内容舞台 */}
-      <main className="flex-1 h-full overflow-y-auto bg-canvas p-8 lg:p-12 select-text relative scrollbar-thin">
-        <div className="absolute top-0 left-0 right-0 h-11 app-drag pointer-events-auto" />
-        {activeSettingsTab === "general" && <GeneralTab />}
-        {activeSettingsTab === "models" && <ModelsTab />}
-        {activeSettingsTab === "history" && <HistoryTab />}
-        {activeSettingsTab === "appearance" && <AppearanceTab />}
-        {activeSettingsTab === "shortcuts" && <ShortcutsTab />}
-        {activeSettingsTab === "usage" && <UsageTab />}
-        {activeSettingsTab === "database" && <DatabaseTab />}
-        {activeSettingsTab === "profile" && <ProfileTab />}
-        {activeSettingsTab === "bridge" && <BridgeTab />}
-        {activeSettingsTab === "plugins" && <PluginsTab />}
-      </main>
+      {activeSettingsTab === "models" ? (
+        <main className="flex-1 h-full overflow-hidden bg-canvas select-text relative flex flex-col min-w-0">
+          <ModelsTab />
+        </main>
+      ) : (
+        <main className="flex-1 h-full overflow-y-auto bg-canvas p-8 lg:p-12 select-text relative scrollbar-thin">
+          <div className="absolute top-0 left-0 right-0 h-11 app-drag pointer-events-auto" />
+          {activeSettingsTab === "general" && <GeneralTab />}
+          {activeSettingsTab === "history" && <HistoryTab />}
+          {activeSettingsTab === "appearance" && <AppearanceTab />}
+          {activeSettingsTab === "shortcuts" && <ShortcutsTab />}
+          {activeSettingsTab === "usage" && <UsageTab />}
+          {activeSettingsTab === "database" && <DatabaseTab />}
+          {activeSettingsTab === "profile" && <ProfileTab />}
+          {activeSettingsTab === "bridge" && <BridgeTab />}
+          {activeSettingsTab === "plugins" && <PluginsTab />}
+        </main>
+      )}
     </div>
   );
 }

@@ -6,6 +6,7 @@ Thumbs.db
 # Environments & secrets
 .env
 .env*.local
+.env.runtime
 *.env
 !.env.example
 *.pem

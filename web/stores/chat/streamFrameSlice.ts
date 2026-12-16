@@ -422,10 +422,10 @@ export function createStreamFrameSlice(
             ...state.lifecycleStateBySession,
             [sessionId]: finalLifecycleState,
           },
-          ...(mode
+          ...(mode === "act"
             ? {
-                ...(syncGlobal ? { runMode: mode } : {}),
-                runModeBySession: { ...state.runModeBySession, [sessionId]: mode },
+                ...(syncGlobal ? { runMode: "act" } : {}),
+                runModeBySession: { ...state.runModeBySession, [sessionId]: "act" },
               }
             : {}),
         };
@@ -583,7 +583,7 @@ export function createStreamFrameSlice(
           : state.attachedContextsBySession;
         const nextSwarmModeBySession = {
           ...state.swarmModeBySession,
-          [sessionId]: effectiveSwarmMode,
+          [sessionId]: false,
           ...(sessionId !== "draft" && state.swarmModeBySession["draft"]
             ? { draft: false }
             : {}),
@@ -596,10 +596,13 @@ export function createStreamFrameSlice(
           },
           attachedContextsBySession: nextAttachedBySession,
           ...computeStreamingState(nextStreamingSessions),
-          runMode: effectiveMode,
+          runMode: "act",
           runModeBySession: {
             ...state.runModeBySession,
-            [sessionId]: effectiveMode,
+            [sessionId]: "act",
+            ...(sessionId !== "draft" && state.runModeBySession["draft"] === "plan"
+              ? { draft: "act" as const }
+              : {}),
           },
           swarmModeBySession: nextSwarmModeBySession,
           lifecycleState: nextInitialState,

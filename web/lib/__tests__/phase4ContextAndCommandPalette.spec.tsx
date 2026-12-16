@@ -31,6 +31,7 @@ const routerPushMock = vi.fn();
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: routerPushMock }),
+  usePathname: () => "/chat",
 }));
 
 const searchWorkspacePathsMock = vi.fn();
@@ -314,8 +315,8 @@ describe("Phase 4: @ 多源上下文胶囊、⌘K 全局命令面板、⌘L 选�
     });
 
     const bar = getByTestId("context-chips-bar");
-    expect(bar.textContent).toContain("@plan");
-    expect(bar.textContent).toContain("@swarm");
+    expect(bar.textContent).toContain("/plan");
+    expect(bar.textContent).toContain("/swarm");
     expect(getByTestId("context-chip-selection").textContent).toContain("L72-85");
     expect(container.innerHTML).not.toContain("#161618");
     expect(container.innerHTML).not.toContain("#2A2A2A");
@@ -476,6 +477,30 @@ describe("Phase 4: @ 多源上下文胶囊、⌘K 全局命令面板、⌘L 选�
     });
     expect(stopSubagentMock).toHaveBeenCalledWith(sid, "subagent_1_aa11");
     expect(stopProcessMock).toHaveBeenCalledWith(4040);
+
+    // 复制当前会话 ID：写入剪贴板并关闭面板
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(window, "isSecureContext", {
+      value: true,
+      configurable: true,
+    });
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    await waitFor(() => {
+      expect(getByTestId("command-palette-modal")).toBeTruthy();
+    });
+    const copySessionIdBtn = getByTestId("palette-item-quick-copy-session-id");
+    expect(copySessionIdBtn.textContent).toContain("复制当前会话 ID");
+    expect(copySessionIdBtn.textContent).toContain(sid);
+    await act(async () => {
+      fireEvent.click(copySessionIdBtn);
+      await Promise.resolve();
+    });
+    expect(writeTextMock).toHaveBeenCalledWith(sid);
+    expect(queryByTestId("command-palette-modal")).toBeNull();
 
     // 点击归档会话跳转
     fireEvent.keyDown(window, { key: "k", metaKey: true });
@@ -653,8 +678,10 @@ describe("Phase 4: @ 多源上下文胶囊、⌘K 全局命令面板、⌘L 选�
     const callArg = sendMessageStreamMock.mock.calls[0][0];
     expect(callArg.sessionId).toBe("sess_migrated_swarm");
     expect(callArg.swarm_mode).toBe(true);
+    expect(callArg.content).toContain("/swarm");
+    expect(callArg.content).toContain("@file:src/main.ts");
     expect(callArg.attached_contexts).toHaveLength(1);
-    expect(useChatStore.getState().swarmModeBySession["sess_migrated_swarm"]).toBe(true);
+    expect(useChatStore.getState().swarmModeBySession["sess_migrated_swarm"]).toBe(false);
     expect(useChatStore.getState().swarmModeBySession["draft"]).toBe(false);
     expect(useChatStore.getState().getAttachedContexts("draft")).toHaveLength(0);
     createSessionSpy.mockRestore();

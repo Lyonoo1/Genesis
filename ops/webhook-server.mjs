@@ -143,7 +143,14 @@ function verifySignedClientRequest(rawBody, tsHeader, sigHeader) {
 }
 
 function isIgnoredOnlyPath(filePath) {
-  return filePath.endsWith('.md') || filePath === '.gitignore' || filePath.startsWith('docs/');
+  return (
+    filePath.endsWith('.md') ||
+    filePath === '.gitignore' ||
+    filePath.startsWith('docs/') ||
+    filePath.startsWith('desktop/') ||
+    filePath.startsWith('examples/') ||
+    filePath === '.github/workflows/desktop-release.yml'
+  );
 }
 
 function shouldSkipPushPayload(payload) {

@@ -1,9 +1,13 @@
 "use client";
 
-import React, { useRef, useEffect, useCallback } from "react";
-import { DiffEditor, DiffOnMount, BeforeMount } from "@monaco-editor/react";
+import React, { useRef, useEffect, useCallback, useState } from "react";
+import { DiffEditor, DiffOnMount, BeforeMount, loader } from "@monaco-editor/react";
 import type * as Monaco from "monaco-editor";
 import { EditorLoadingSkeleton } from "./EditorLoadingSkeleton";
+import { CodeEditorFallback } from "./CodeEditorFallback";
+import { EditorErrorBoundary } from "./EditorErrorBoundary";
+
+const MONACO_DIFF_LOAD_TIMEOUT_MS = 6000;
 
 interface MonacoDiffEditorProps {
   original: string;
@@ -25,6 +29,43 @@ export function MonacoDiffEditor({
   onChange,
 }: MonacoDiffEditorProps) {
   const diffEditorRef = useRef<Monaco.editor.IStandaloneDiffEditor | null>(null);
+  const [isMounted, setIsMounted] = useState(false);
+  const [fallbackReason, setFallbackReason] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+
+  useEffect(() => {
+    if (fallbackReason || isMounted) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (!cancelled && !diffEditorRef.current) {
+        setFallbackReason("差异对比编辑器加载超时，已自动切换至轻量视图");
+      }
+    }, MONACO_DIFF_LOAD_TIMEOUT_MS);
+
+    try {
+      loader.init().catch(() => {
+        if (!cancelled && !diffEditorRef.current) {
+          setFallbackReason("差异对比编辑器资源加载失败，已自动切换至轻量视图");
+        }
+      });
+    } catch {
+      if (!cancelled && !diffEditorRef.current) {
+        setFallbackReason("差异对比编辑器初始化异常，已自动切换至轻量视图");
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [fallbackReason, isMounted, retryNonce]);
+
+  const handleRetryMonaco = useCallback(() => {
+    diffEditorRef.current = null;
+    setIsMounted(false);
+    setFallbackReason(null);
+    setRetryNonce((n) => n + 1);
+  }, []);
 
   const handleBeforeMount: BeforeMount = (monaco) => {
     monaco.editor.defineTheme("genesis-dark", {
@@ -66,6 +107,8 @@ export function MonacoDiffEditor({
 
   const handleOnMount: DiffOnMount = (editor, monaco) => {
     diffEditorRef.current = editor;
+    setIsMounted(true);
+    setFallbackReason(null);
     monaco.editor.setTheme("genesis-dark");
 
     const modifiedEditor = editor.getModifiedEditor();
@@ -124,36 +167,61 @@ export function MonacoDiffEditor({
     };
   }, []);
 
+  if (fallbackReason) {
+    return (
+      <CodeEditorFallback
+        value={modified}
+        onChange={(val) => onChange?.(val)}
+        readOnly={readOnly}
+        reason={fallbackReason}
+        onRetryMonaco={handleRetryMonaco}
+      />
+    );
+  }
+
   return (
     <div ref={containerRef} className="w-full h-full min-h-0 relative bg-[#161618]">
-      <DiffEditor
-        height="100%"
-        width="100%"
-        language={language}
-        original={original}
-        modified={modified}
-        theme="genesis-dark"
-        beforeMount={handleBeforeMount}
-        onMount={handleOnMount}
-        loading={<EditorLoadingSkeleton />}
-        options={{
-          readOnly,
-          originalEditable: false,
-          renderSideBySide: diffLayout === "split",
-          wordWrap: wordWrap ? "on" : "off",
-          fontSize: 13,
-          lineHeight: 21,
-          fontFamily: "'JetBrains Mono', 'Fira Code', Menlo, Monaco, monospace",
-          fontLigatures: true,
-          smoothScrolling: true,
-          renderLineHighlight: "all",
-          lineNumbers: "on",
-          lineNumbersMinChars: 3,
-          scrollBeyondLastLine: false,
-          automaticLayout: true,
-          padding: { top: 12, bottom: 16 },
-        }}
-      />
+      <EditorErrorBoundary
+        fallback={
+          <CodeEditorFallback
+            value={modified}
+            onChange={(val) => onChange?.(val)}
+            readOnly={readOnly}
+            reason="差异对比编辑器运行异常，已自动切换至轻量视图"
+            onRetryMonaco={handleRetryMonaco}
+          />
+        }
+      >
+        <DiffEditor
+          key={retryNonce}
+          height="100%"
+          width="100%"
+          language={language}
+          original={original}
+          modified={modified}
+          theme="genesis-dark"
+          beforeMount={handleBeforeMount}
+          onMount={handleOnMount}
+          loading={<EditorLoadingSkeleton />}
+          options={{
+            readOnly,
+            originalEditable: false,
+            renderSideBySide: diffLayout === "split",
+            wordWrap: wordWrap ? "on" : "off",
+            fontSize: 13,
+            lineHeight: 21,
+            fontFamily: "'JetBrains Mono', 'Fira Code', Menlo, Monaco, monospace",
+            fontLigatures: true,
+            smoothScrolling: true,
+            renderLineHighlight: "all",
+            lineNumbers: "on",
+            lineNumbersMinChars: 3,
+            scrollBeyondLastLine: false,
+            automaticLayout: true,
+            padding: { top: 12, bottom: 16 },
+          }}
+        />
+      </EditorErrorBoundary>
     </div>
   );
 }

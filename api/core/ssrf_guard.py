@@ -9,6 +9,8 @@ from core.config import settings
 from core.exceptions import AppException, ErrorCode
 
 _ALLOWED_SCHEMES = {"http", "https"}
+# RFC 2544 基准测试网段，Clash / Mihomo / Surge / Shadowrocket 等本地 TUN 代理默认用作 Fake-IP 池
+_PROXY_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
 
 
 def _get_allowed_local_hosts() -> set[str]:
@@ -16,6 +18,23 @@ def _get_allowed_local_hosts() -> set[str]:
     if not raw:
         return set()
     return {item.strip().lower() for item in raw.split(",") if item.strip()}
+
+
+def _allow_proxy_fake_ip() -> bool:
+    """是否允许域名 DNS 解析结果落在代理 Fake-IP 网段 (198.18.0.0/15)"""
+    if settings.ALLOW_PROXY_FAKE_IP is not None:
+        return bool(settings.ALLOW_PROXY_FAKE_IP)
+    if settings.STANDALONE_MODE:
+        return True
+    return (settings.ENVIRONMENT or "").strip().lower() != "production"
+
+
+def _is_proxy_fake_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return ip_obj.ipv4_mapped in _PROXY_FAKE_IP_NETWORK
+        return False
+    return ip_obj in _PROXY_FAKE_IP_NETWORK
 
 
 def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -181,6 +200,7 @@ def validate_outbound_url(
             status_code=status.HTTP_403_FORBIDDEN,
         )
 
+    allow_fake_ip = _allow_proxy_fake_ip()
     for ip_str in resolved_ips:
         try:
             ip_obj = ipaddress.ip_address(ip_str)
@@ -190,6 +210,8 @@ def validate_outbound_url(
                 message=f"SSRF 安全拦截：解析到非法 IP 地址 ({ip_str})",
                 status_code=status.HTTP_403_FORBIDDEN,
             )
+        if allow_fake_ip and _is_proxy_fake_ip(ip_obj):
+            continue
         if _is_blocked_ip(ip_obj):
             raise AppException(
                 code=ErrorCode.FORBIDDEN,

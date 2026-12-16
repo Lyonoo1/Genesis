@@ -24,6 +24,7 @@ import {
   type WorkspaceSearchPathItem,
 } from "@/lib/api/workspace";
 import { getCachedLocalFileTree } from "@/hooks/useLocalWorkspace";
+import type { AttachedContextItem } from "@/types";
 
 export interface SkillOption {
   id: string;
@@ -128,6 +129,7 @@ interface SkillMentionDropdownProps {
   extraOptions?: SkillOption[];
   sessionId?: string | null;
   projectId?: string | null;
+  triggerChar?: "@" | "/";
   drilldownKind?: "file" | "folder" | null;
   onExitDrilldown?: () => void;
   onVisibleOptionsChange?: (options: SkillOption[]) => void;
@@ -156,6 +158,48 @@ export function filterMentionOptions(
   );
 }
 
+export interface MentionTriggerMatch {
+  triggerChar: "@" | "/";
+  drilldownKind: "file" | "folder" | null;
+  query: string;
+  range: { start: number; end: number };
+}
+
+export function detectMentionTriggerMatch(
+  value: string,
+  cursorPos: number
+): MentionTriggerMatch | null {
+  const beforeCursor = value.slice(0, cursorPos);
+  const drillMatch = beforeCursor.match(/(?:^|\s)@(file|folder)\s([^\s@]*)$/i);
+  if (drillMatch) {
+    return {
+      triggerChar: "@",
+      drilldownKind: drillMatch[1].toLowerCase() === "folder" ? "folder" : "file",
+      query: drillMatch[2] || "",
+      range: { start: beforeCursor.lastIndexOf("@"), end: cursorPos },
+    };
+  }
+  const slashMatch = beforeCursor.match(/(?:^|\s)\/([^\s/@]*)$/);
+  if (slashMatch) {
+    return {
+      triggerChar: "/",
+      drilldownKind: null,
+      query: slashMatch[1] || "",
+      range: { start: beforeCursor.lastIndexOf("/"), end: cursorPos },
+    };
+  }
+  const match = beforeCursor.match(/(?:^|\s)@([^\s@]*)$/);
+  if (match) {
+    return {
+      triggerChar: "@",
+      drilldownKind: null,
+      query: match[1] || "",
+      range: { start: beforeCursor.lastIndexOf("@"), end: cursorPos },
+    };
+  }
+  return null;
+}
+
 export function parsePromptModeDirective(
   rawText: string,
   fallbackMode: "plan" | "act",
@@ -165,30 +209,34 @@ export function parsePromptModeDirective(
   mode: "plan" | "act";
   swarmMode: boolean;
   explicitModeChanged: boolean;
+  directive: "/plan" | "/act" | "/swarm" | null;
 } {
   const trimmed = rawText.trim();
-  if (/^@swarm(?:\s+|$)/i.test(trimmed)) {
+  if (/^[/@]swarm(?:\s+|$)/i.test(trimmed)) {
     return {
-      prompt: trimmed.replace(/^@swarm\s*/i, "").trim(),
+      prompt: trimmed.replace(/^[/@]swarm\s*/i, "").trim(),
       mode: "act",
       swarmMode: true,
       explicitModeChanged: true,
+      directive: "/swarm",
     };
   }
-  if (/^@plan(?:\s+|$)/i.test(trimmed)) {
+  if (/^[/@]plan(?:\s+|$)/i.test(trimmed)) {
     return {
-      prompt: trimmed.replace(/^@plan\s*/i, "").trim(),
+      prompt: trimmed.replace(/^[/@]plan\s*/i, "").trim(),
       mode: "plan",
       swarmMode: false,
       explicitModeChanged: true,
+      directive: "/plan",
     };
   }
-  if (/^@act(?:\s+|$)/i.test(trimmed)) {
+  if (/^[/@]act(?:\s+|$)/i.test(trimmed)) {
     return {
-      prompt: trimmed.replace(/^@act\s*/i, "").trim(),
+      prompt: trimmed.replace(/^[/@]act\s*/i, "").trim(),
       mode: "act",
       swarmMode: fallbackSwarm,
       explicitModeChanged: true,
+      directive: "/act",
     };
   }
   return {
@@ -196,7 +244,177 @@ export function parsePromptModeDirective(
     mode: fallbackMode,
     swarmMode: fallbackSwarm,
     explicitModeChanged: false,
+    directive: null,
   };
+}
+
+export interface ParsedCommandToken {
+  raw: string;
+  kind: "mode" | "swarm" | "skill" | "file" | "folder" | "git-diff" | "terminal" | "selection";
+  name: string;
+  label?: string;
+}
+
+const BUILTIN_SKILL_LABEL_MAP: Record<string, string> = {
+  "code-review": "代码审查",
+  "unit-test": "单测生成",
+  debug: "根因排查",
+};
+
+const MODE_LABEL_MAP: Record<string, string> = {
+  plan: "规划模式",
+  act: "执行模式",
+  swarm: "并行协同",
+};
+
+export function composePromptWithCommands(params: {
+  prompt: string;
+  mode?: "plan" | "act";
+  explicitModeDirective?: "/plan" | "/act" | "/swarm" | null;
+  swarmMode?: boolean;
+  skillName?: string | null;
+  attachedContexts?: AttachedContextItem[];
+}): string {
+  const {
+    prompt,
+    mode,
+    explicitModeDirective,
+    swarmMode,
+    skillName,
+    attachedContexts = [],
+  } = params;
+  const cleanPrompt = prompt.trim();
+  if (!cleanPrompt) return "";
+
+  const tokens: string[] = [];
+  const pushUnique = (token: string) => {
+    const normalized = token.trim();
+    if (!normalized) return;
+    if (!tokens.some((t) => t.toLowerCase() === normalized.toLowerCase())) {
+      tokens.push(normalized);
+    }
+  };
+
+  if (swarmMode) {
+    pushUnique("/swarm");
+  } else if (mode === "plan") {
+    pushUnique("/plan");
+  } else if (explicitModeDirective === "/act") {
+    pushUnique("/act");
+  }
+
+  if (skillName && skillName.trim()) {
+    const normalizedSkill = skillName.trim().replace(/^[@/]+/, "");
+    if (normalizedSkill) {
+      pushUnique(`@${normalizedSkill}`);
+    }
+  }
+
+  for (const ctx of attachedContexts) {
+    if (!ctx) continue;
+    if (ctx.kind === "file") {
+      pushUnique(`@file:${ctx.path || ctx.label}`);
+    } else if (ctx.kind === "folder") {
+      pushUnique(`@folder:${ctx.path || ctx.label}`);
+    } else if (ctx.kind === "git-diff") {
+      pushUnique("@git-diff");
+    } else if (ctx.kind === "terminal") {
+      pushUnique("@terminal");
+    } else if (ctx.kind === "selection") {
+      const loc = ctx.path
+        ? `${ctx.path}${
+            ctx.start_line
+              ? `:L${ctx.start_line}${ctx.end_line ? `-${ctx.end_line}` : ""}`
+              : ""
+          }`
+        : ctx.label;
+      pushUnique(`@selection:${loc}`);
+    } else if (ctx.kind === "mcp") {
+      const mcpName =
+        (typeof ctx.meta?.name === "string" && ctx.meta.name.trim()) ||
+        ctx.label.replace(/\s+/g, "-");
+      pushUnique(`@${mcpName}`);
+    } else if (ctx.kind === "skill") {
+      pushUnique(`@${ctx.label.replace(/^@+/, "")}`);
+    }
+  }
+
+  // Avoid duplicating tokens that are already at the start of cleanPrompt
+  const existingParsed = parseMessageCommandTokens(cleanPrompt);
+  const existingLower = new Set(existingParsed.tokens.map((t) => t.raw.toLowerCase()));
+  const missingTokens = tokens.filter((t) => !existingLower.has(t.toLowerCase()));
+
+  if (missingTokens.length === 0) return cleanPrompt;
+  return `${missingTokens.join(" ")} ${cleanPrompt}`;
+}
+
+const LEADING_COMMAND_TOKEN_RE =
+  /^(\/(?:plan|act|swarm)|@(?:plan|act|swarm)|@(?:file|folder|selection):[^\s]+|@(?:git-diff|terminal)|@[a-zA-Z0-9][a-zA-Z0-9._-]*)(?=\s|$)/i;
+
+export function parseMessageCommandTokens(
+  rawContent: string,
+  activeSkillId?: string | null
+): {
+  tokens: ParsedCommandToken[];
+  body: string;
+} {
+  let rest = (rawContent || "").trimStart();
+  const tokens: ParsedCommandToken[] = [];
+
+  while (rest.length > 0) {
+    const match = rest.match(LEADING_COMMAND_TOKEN_RE);
+    if (!match) break;
+    const raw = match[1];
+    const lower = raw.toLowerCase();
+
+    if (lower === "/swarm" || lower === "@swarm") {
+      tokens.push({ raw: "/swarm", kind: "swarm", name: "swarm", label: MODE_LABEL_MAP.swarm });
+    } else if (lower === "/plan" || lower === "@plan") {
+      tokens.push({ raw: "/plan", kind: "mode", name: "plan", label: MODE_LABEL_MAP.plan });
+    } else if (lower === "/act" || lower === "@act") {
+      tokens.push({ raw: "/act", kind: "mode", name: "act", label: MODE_LABEL_MAP.act });
+    } else if (lower === "@git-diff") {
+      tokens.push({ raw: "@git-diff", kind: "git-diff", name: "git-diff", label: "Git 变更" });
+    } else if (lower === "@terminal") {
+      tokens.push({ raw: "@terminal", kind: "terminal", name: "terminal", label: "终端输出" });
+    } else if (lower.startsWith("@file:")) {
+      const target = raw.slice(6);
+      tokens.push({ raw, kind: "file", name: "file", label: target });
+    } else if (lower.startsWith("@folder:")) {
+      const target = raw.slice(8);
+      tokens.push({ raw, kind: "folder", name: "folder", label: target });
+    } else if (lower.startsWith("@selection:")) {
+      const target = raw.slice(11);
+      tokens.push({ raw, kind: "selection", name: "selection", label: target });
+    } else if (raw.startsWith("@")) {
+      const skillName = raw.slice(1);
+      tokens.push({
+        raw,
+        kind: "skill",
+        name: skillName,
+        label: BUILTIN_SKILL_LABEL_MAP[skillName.toLowerCase()],
+      });
+    }
+
+    rest = rest.slice(raw.length).replace(/^\s+/, "");
+  }
+
+  if (activeSkillId && activeSkillId.trim()) {
+    const normalizedSkill = activeSkillId.trim().replace(/^[@/]+/, "");
+    const alreadyPresent = tokens.some(
+      (t) => t.kind === "skill" && t.name.toLowerCase() === normalizedSkill.toLowerCase()
+    );
+    if (!alreadyPresent) {
+      tokens.push({
+        raw: `@${normalizedSkill}`,
+        kind: "skill",
+        name: normalizedSkill,
+        label: BUILTIN_SKILL_LABEL_MAP[normalizedSkill.toLowerCase()],
+      });
+    }
+  }
+
+  return { tokens, body: rest };
 }
 
 function toPathSkillOption(item: WorkspaceSearchPathItem): SkillOption {
@@ -257,6 +475,7 @@ export function SkillMentionDropdown({
   extraOptions = [],
   sessionId = null,
   projectId = null,
+  triggerChar = "@",
   drilldownKind: controlledDrilldown,
   onExitDrilldown,
   onVisibleOptionsChange,
@@ -272,9 +491,10 @@ export function SkillMentionDropdown({
 
   const trimmedQuery = query.trim();
 
-  // 异步检索工作区路径（支持 @file / @folder 钻取模式与直接 @路径 匹配）
+  // 异步检索工作区路径（仅在 @ 触发或 @file / @folder 钻取模式时启用）
   useEffect(() => {
-    const shouldSearch = Boolean(activeDrilldown) || trimmedQuery.length > 0;
+    const shouldSearch =
+      triggerChar !== "/" && (Boolean(activeDrilldown) || trimmedQuery.length > 0);
     if (!shouldSearch) {
       setPathOptions([]);
       setIsSearchingPaths(false);
@@ -327,7 +547,7 @@ export function SkillMentionDropdown({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [activeDrilldown, trimmedQuery, sessionId, projectId]);
+  }, [triggerChar, activeDrilldown, trimmedQuery, sessionId, projectId]);
 
   const staticFiltered = useMemo(
     () =>
@@ -342,16 +562,25 @@ export function SkillMentionDropdown({
     [staticFiltered]
   );
   const contextSources = useMemo(
-    () => staticFiltered.filter((item) => item.category === "context"),
-    [staticFiltered]
+    () =>
+      triggerChar === "/"
+        ? []
+        : staticFiltered.filter((item) => item.category === "context"),
+    [staticFiltered, triggerChar]
   );
   const skills = useMemo(
-    () => staticFiltered.filter((item) => item.category === "skill"),
-    [staticFiltered]
+    () =>
+      triggerChar === "/"
+        ? []
+        : staticFiltered.filter((item) => item.category === "skill"),
+    [staticFiltered, triggerChar]
   );
   const mcps = useMemo(
-    () => staticFiltered.filter((item) => item.category === "mcp"),
-    [staticFiltered]
+    () =>
+      triggerChar === "/"
+        ? []
+        : staticFiltered.filter((item) => item.category === "mcp"),
+    [staticFiltered, triggerChar]
   );
 
   const visibleOptions = useMemo(() => {
@@ -434,15 +663,25 @@ export function SkillMentionDropdown({
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <span className="font-mono text-xs font-medium text-fg-primary truncate">
-                      {isPath ? item.name : `@${item.name}`}
+                      {isPath
+                        ? item.name
+                        : item.category === "mode"
+                        ? `/${item.name}`
+                        : `@${item.name}`}
                     </span>
                     {!isPath && item.label && (
-                      <span className="text-2xs text-fg-secondary truncate">
+                      <span className="font-sans text-2xs text-fg-secondary truncate">
                         {item.label}
                       </span>
                     )}
                   </div>
-                  <span className="text-2xs font-mono text-fg-muted shrink-0">
+                  <span
+                    className={`text-2xs text-fg-muted shrink-0 ${
+                      item.category === "path" || item.category === "mcp"
+                        ? "font-mono"
+                        : "font-sans"
+                    }`}
+                  >
                     {item.category === "mode"
                       ? "模式"
                       : item.category === "context"
@@ -489,8 +728,9 @@ export function SkillMentionDropdown({
             <ArrowLeft className="w-3 h-3" />
             <span>返回</span>
           </button>
-          <span className="text-2xs font-mono text-fg-secondary truncate">
-            {activeDrilldown === "folder" ? "@folder 目录检索" : "@file 文件检索"}
+          <span className="text-2xs font-sans text-fg-secondary truncate">
+            <span className="font-mono">{activeDrilldown === "folder" ? "@folder" : "@file"}</span>
+            {activeDrilldown === "folder" ? " 目录检索" : " 文件检索"}
             {trimmedQuery ? ` · ${trimmedQuery}` : ""}
           </span>
           {isSearchingPaths && (
@@ -519,7 +759,7 @@ export function SkillMentionDropdown({
           )
         )}
 
-        <div className="mt-1 pt-1 px-3 pb-0.5 border-t border-hairline flex items-center justify-between text-2xs font-mono text-fg-muted">
+        <div className="mt-1 pt-1 px-3 pb-0.5 border-t border-hairline flex items-center justify-between text-2xs font-sans text-fg-muted">
           <span>↑↓ 选择 · Enter 挂载</span>
           <span>Esc 返回</span>
         </div>
@@ -573,7 +813,7 @@ export function SkillMentionDropdown({
           pathOptions.length > 0 ||
           skills.length > 0
       )}
-      <div className="mt-1 pt-1 px-3 pb-0.5 border-t border-hairline flex items-center justify-between text-2xs font-mono text-fg-muted">
+      <div className="mt-1 pt-1 px-3 pb-0.5 border-t border-hairline flex items-center justify-between text-2xs font-sans text-fg-muted">
         <span>↑↓ 选择 · Enter / Tab 确认</span>
         <span>Esc 关闭</span>
       </div>

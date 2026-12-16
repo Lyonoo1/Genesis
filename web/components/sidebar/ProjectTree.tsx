@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useMemo } from "react";
-import { useRouter } from "next/navigation";
+import { useRouter, usePathname } from "next/navigation";
 import {
   Folder,
   ChevronRight,
@@ -17,7 +17,7 @@ import {
   HardDrive,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import { useSessionStore } from "@/stores/useSessionStore";
+import { useSessionStore, navigateToSession } from "@/stores/useSessionStore";
 import { useChatStore } from "@/stores/useChatStore";
 import { Session, Project } from "@/types";
 import { EditProjectModal, getProjectIconComponent } from "./EditProjectModal";
@@ -28,13 +28,13 @@ import { pickFolder } from "@/lib/workspace/pickFolder";
 
 export function ProjectTree() {
   const router = useRouter();
+  const pathname = usePathname();
   const {
     projects,
     sessions,
     activeSessionId,
     toggleProjectExpand,
     setActiveProjectId,
-    setActiveSessionId,
     togglePinSession,
     archiveSession,
     addProject,
@@ -54,7 +54,6 @@ export function ProjectTree() {
       activeSessionId: s.activeSessionId,
       toggleProjectExpand: s.toggleProjectExpand,
       setActiveProjectId: s.setActiveProjectId,
-      setActiveSessionId: s.setActiveSessionId,
       togglePinSession: s.togglePinSession,
       archiveSession: s.archiveSession,
       addProject: s.addProject,
@@ -187,11 +186,11 @@ export function ProjectTree() {
           (s) => s && s.project_id === existing.id && !s.is_archived
         );
         if (projSessions.length > 0) {
-          router.push(`/chat/${projSessions[0].id}`);
+          navigateToSession(router, projSessions[0].id, pathname);
         } else {
           const newSession = await createSession("新对话", existing.id);
           if (newSession?.id) {
-            router.push(`/chat/${newSession.id}`);
+            navigateToSession(router, newSession.id, pathname);
           }
         }
         return;
@@ -214,7 +213,7 @@ export function ProjectTree() {
 
       const newSession = await createSession("新对话", newProj.id);
       if (newSession && newSession.id) {
-        router.push(`/chat/${newSession.id}`);
+        navigateToSession(router, newSession.id, pathname);
       }
     }
   };
@@ -230,8 +229,7 @@ export function ProjectTree() {
 
   const handleSelectSession = (session: Session, projectId?: string) => {
     setActiveProjectId(projectId || null);
-    setActiveSessionId(session.id);
-    router.push(`/chat/${session.id}`);
+    navigateToSession(router, session.id, pathname);
   };
 
   const handleToggleProject = (project: Project) => {
@@ -250,7 +248,11 @@ export function ProjectTree() {
         const remaining = sessions.filter(
           (s) => s.id !== session.id && !s.is_archived
         );
-        router.push(remaining.length > 0 ? `/chat/${remaining[0].id}` : "/chat");
+        navigateToSession(
+          router,
+          remaining.length > 0 ? remaining[0].id : null,
+          pathname
+        );
       }
       showArchiveToast("session", session.id, session.title);
     }
@@ -535,7 +537,7 @@ export function ProjectTree() {
                                   setActiveProjectId(project.id);
                                   const newSess = await createSession("新对话", project.id);
                                   if (newSess?.id) {
-                                    router.push(`/chat/${newSess.id}`);
+                                    navigateToSession(router, newSess.id, pathname);
                                   }
                                 }}
                                 className="w-full px-2.5 py-1.5 flex items-center gap-2 text-fg-primary hover:bg-hover text-left cursor-pointer"
@@ -566,7 +568,11 @@ export function ProjectTree() {
                                     const remaining = sessions.filter(
                                       (s) => s.id !== activeSessionId && s.project_id !== project.id && !s.is_archived
                                     );
-                                    router.push(remaining.length > 0 ? `/chat/${remaining[0].id}` : "/chat");
+                                    navigateToSession(
+                                      router,
+                                      remaining.length > 0 ? remaining[0].id : null,
+                                      pathname
+                                    );
                                   }
                                   showArchiveToast("project", project.id, project.name);
                                 }}
@@ -602,7 +608,7 @@ export function ProjectTree() {
                             setActiveProjectId(project.id);
                             const newSess = await createSession("新对话", project.id);
                             if (newSess?.id) {
-                              router.push(`/chat/${newSess.id}`);
+                              navigateToSession(router, newSess.id, pathname);
                             }
                           }}
                           className="p-1 rounded-ctrl text-fg-muted hover:text-fg-primary hover:bg-hover transition-colors cursor-pointer"
@@ -689,7 +695,7 @@ export function ProjectTree() {
               setActiveProjectId(null);
               const newSess = await createSession("新对话");
               if (newSess?.id) {
-                router.push(`/chat/${newSess.id}`);
+                navigateToSession(router, newSess.id, pathname);
               }
             }}
             className="p-1 rounded-ctrl text-fg-muted hover:text-fg-primary hover:bg-hover transition-colors cursor-pointer opacity-0 group-hover/dialog-header:opacity-100"

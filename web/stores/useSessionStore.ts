@@ -14,6 +14,12 @@ import {
   deleteProjectApi,
 } from "@/lib/api/projects";
 import { useWorkbenchStore } from "./useWorkbenchStore";
+import { isElectronDesktop } from "@/lib/env";
+
+export interface SessionRouterLike {
+  push: (href: string) => void;
+  replace?: (href: string) => void;
+}
 
 const STORAGE_KEY = "genesis_sessions_cache";
 const PROJECTS_KEY = "genesis_projects_cache";
@@ -873,3 +879,67 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
   },
 }));
+
+/**
+ * 双端统一会话导航：
+ * - Web 端：保持 Next.js 动态路由 `/chat/${sessionId}` 导航；
+ * - 桌面端（Electron + Next.js static export）：
+ *   静态导出仅存在 `/chat` 与 `/chat/default`，调用 `router.push("/chat/<uuid>")` 会因 RSC `.txt` 缺失
+ *   触发 MPA 硬刷新导致整页闪屏。桌面端统一停留在静态路由 `/chat`，通过 store 状态切换会话，
+ *   并用 `history.replaceState` 同步 `/chat?session=<id>` 支持刷新恢复，彻底消除切换闪屏。
+ */
+export function navigateToSession(
+  router: SessionRouterLike,
+  sessionId: string | null,
+  currentPathname?: string | null
+): void {
+  const store = useSessionStore.getState();
+  store.setActiveSessionId(sessionId);
+
+  if (isElectronDesktop()) {
+    if (sessionId) {
+      import("@/stores/useChatStore")
+        .then(({ useChatStore }) => {
+          useChatStore.getState().switchSession(sessionId);
+        })
+        .catch(() => {});
+    }
+
+    const pathname =
+      currentPathname ??
+      (typeof window !== "undefined" ? window.location.pathname : "");
+    const targetUrl = sessionId
+      ? `/chat?session=${encodeURIComponent(sessionId)}`
+      : "/chat";
+
+    // 已在对话舞台（/ 或 /chat）：静默同步 URL，零 RSC 请求、零重挂载、零闪屏
+    if (pathname === "/" || pathname === "/chat") {
+      if (typeof window !== "undefined") {
+        try {
+          window.history.replaceState(window.history.state, "", targetUrl);
+        } catch {}
+      }
+      return;
+    }
+
+    // 若停留在 /chat/<id> 动态路径，软替换回真实存在的静态路由 /chat
+    if (pathname.startsWith("/chat/")) {
+      if (typeof router.replace === "function") {
+        router.replace(targetUrl);
+      } else {
+        router.push(targetUrl);
+      }
+      return;
+    }
+
+    // 从 /marketplace、/settings 等非对话页切回对话页：软导航至真实静态路由 /chat
+    router.push(targetUrl);
+    return;
+  }
+
+  if (sessionId) {
+    router.push(`/chat/${sessionId}`);
+  } else {
+    router.push("/chat");
+  }
+}

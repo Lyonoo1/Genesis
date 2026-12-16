@@ -1,14 +1,15 @@
 "use client";
 
 import React, { useCallback, useEffect } from "react";
-import { useRouter } from "next/navigation";
+import { useRouter, usePathname } from "next/navigation";
 import { AlertTriangle, Trash2 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import { useSessionStore } from "@/stores/useSessionStore";
+import { useSessionStore, navigateToSession } from "@/stores/useSessionStore";
 import { Button } from "@/components/ui";
 
 export function DeleteConfirmModal() {
   const router = useRouter();
+  const pathname = usePathname();
   const {
     isDeleteModalOpen,
     closeDeleteModal,
@@ -44,13 +45,9 @@ export function DeleteConfirmModal() {
     await confirmDelete();
 
     if (isCurrentActive) {
-      if (nextActiveId) {
-        router.push(`/chat/${nextActiveId}`);
-      } else {
-        router.push("/chat");
-      }
+      navigateToSession(router, nextActiveId, pathname);
     }
-  }, [deleteModalSessionId, activeSessionId, sessions, confirmDelete, router]);
+  }, [deleteModalSessionId, activeSessionId, sessions, confirmDelete, router, pathname]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {

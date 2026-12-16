@@ -1,14 +1,9 @@
 /* ==============================================================================
    Genesis Precision Graphite Design System
    - Dual-theme CSS custom properties (Dark default + Minimal Light)
-   - Geist Sans / Plus Jakarta Sans + Geist Mono / JetBrains Mono
+   - Geist Sans + System CJK Sans (PingFang SC / Microsoft YaHei) & Geist Mono / JetBrains Mono
    - Standards-first scrollbar styling with @supports WebKit fallback
    ============================================================================== */
-@import "@fontsource/plus-jakarta-sans/400.css";
-@import "@fontsource/plus-jakarta-sans/500.css";
-@import "@fontsource/plus-jakarta-sans/600.css";
-@import "@fontsource/plus-jakarta-sans/700.css";
-
 @import "@fontsource/jetbrains-mono/400.css";
 @import "@fontsource/jetbrains-mono/500.css";
 @import "@fontsource/jetbrains-mono/600.css";
@@ -170,9 +165,18 @@ body {
   padding: 0;
   background-color: var(--bg-canvas);
   color: var(--fg-primary);
-  font-family: var(--font-geist-sans), "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+  font-family: var(--font-geist-sans), -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  text-rendering: optimizeLegibility;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+code,
+kbd,
+pre,
+samp {
+  font-family: var(--font-geist-mono), "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", monospace;
 }
 
 ::selection,

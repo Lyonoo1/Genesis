@@ -1,14 +1,18 @@
 "use client";
 
 import React, { useRef, useEffect, useCallback, useState } from "react";
-import Editor, { OnMount, BeforeMount } from "@monaco-editor/react";
+import Editor, { OnMount, BeforeMount, loader } from "@monaco-editor/react";
 import type * as Monaco from "monaco-editor";
 import { MessageSquarePlus } from "lucide-react";
 import { EditorLoadingSkeleton } from "./EditorLoadingSkeleton";
+import { CodeEditorFallback } from "./CodeEditorFallback";
+import { EditorErrorBoundary } from "./EditorErrorBoundary";
 import { useChatStore } from "@/stores/useChatStore";
 import { useSessionStore } from "@/stores/useSessionStore";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { useCanvasStore } from "@/stores/useCanvasStore";
+
+const MONACO_LOAD_TIMEOUT_MS = 6000;
 
 interface MonacoCodeEditorProps {
   value: string;
@@ -68,6 +72,51 @@ export function MonacoCodeEditor({
 }: MonacoCodeEditorProps) {
   const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
   const [hasSelection, setHasSelection] = useState(false);
+  const [isMonacoMounted, setIsMonacoMounted] = useState(false);
+  const [fallbackReason, setFallbackReason] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+
+  // Monaco CDN 加载防卡死守卫：超时或加载失败时自动降级至轻量行号编辑器，杜绝无限 loading
+  useEffect(() => {
+    if (fallbackReason || isMonacoMounted) return;
+    let cancelled = false;
+
+    const timer = window.setTimeout(() => {
+      if (!cancelled && !editorRef.current) {
+        setFallbackReason("高级代码编辑器加载超时，已自动切换至轻量编辑器（可正常查看与编辑）");
+      }
+    }, MONACO_LOAD_TIMEOUT_MS);
+
+    try {
+      const initPromise = loader.init();
+      initPromise.catch((err) => {
+        if (!cancelled && !editorRef.current) {
+          const msg = err instanceof Error ? err.message : "";
+          setFallbackReason(
+            msg
+              ? `高级代码编辑器加载受阻（${msg}），已切换至轻量编辑器`
+              : "高级代码编辑器资源不可达，已自动切换至轻量编辑器"
+          );
+        }
+      });
+    } catch {
+      if (!cancelled && !editorRef.current) {
+        setFallbackReason("高级代码编辑器初始化异常，已自动切换至轻量编辑器");
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [fallbackReason, isMonacoMounted, retryNonce]);
+
+  const handleRetryMonaco = useCallback(() => {
+    editorRef.current = null;
+    setIsMonacoMounted(false);
+    setFallbackReason(null);
+    setRetryNonce((n) => n + 1);
+  }, []);
 
   const handleBeforeMount: BeforeMount = (monaco) => {
     monaco.editor.defineTheme("genesis-dark", {
@@ -153,6 +202,8 @@ export function MonacoCodeEditor({
 
   const handleOnMount: OnMount = (editor, monaco) => {
     editorRef.current = editor;
+    setIsMonacoMounted(true);
+    setFallbackReason(null);
     monaco.editor.setTheme("genesis-dark");
 
     // 绑定 ⌘S / Ctrl+S 保存快捷键
@@ -228,6 +279,19 @@ export function MonacoCodeEditor({
     };
   }, []);
 
+  if (fallbackReason) {
+    return (
+      <CodeEditorFallback
+        value={value}
+        onChange={onChange}
+        onSave={onSave}
+        readOnly={readOnly}
+        reason={fallbackReason}
+        onRetryMonaco={handleRetryMonaco}
+      />
+    );
+  }
+
   return (
     <div ref={containerRef} className="w-full h-full min-h-0 relative bg-canvas">
       {hasSelection && (
@@ -243,38 +307,53 @@ export function MonacoCodeEditor({
           <span className="font-mono text-2xs text-fg-muted tabular-nums">⌘L</span>
         </button>
       )}
-      <Editor
-        height="100%"
-        width="100%"
-        language={language}
-        value={value}
-        theme="genesis-dark"
-        beforeMount={handleBeforeMount}
-        onMount={handleOnMount}
-        onChange={(val) => onChange(val ?? "")}
-        loading={<EditorLoadingSkeleton />}
-        options={{
-          readOnly,
-          wordWrap: wordWrap ? "on" : "off",
-          minimap: { enabled: minimap },
-          fontSize: 13,
-          lineHeight: 21,
-          fontFamily: "'JetBrains Mono', 'Fira Code', Menlo, Monaco, monospace",
-          fontLigatures: true,
-          cursorBlinking: "smooth",
-          cursorSmoothCaretAnimation: "on",
-          smoothScrolling: true,
-          renderLineHighlight: "all",
-          lineNumbers: "on",
-          lineNumbersMinChars: 3,
-          glyphMargin: false,
-          folding: true,
-          scrollBeyondLastLine: false,
-          automaticLayout: true,
-          tabSize: 2,
-          padding: { top: 12, bottom: 16 },
-        }}
-      />
+      <EditorErrorBoundary
+        fallback={
+          <CodeEditorFallback
+            value={value}
+            onChange={onChange}
+            onSave={onSave}
+            readOnly={readOnly}
+            reason="高级代码编辑器运行异常，已自动切换至轻量编辑器"
+            onRetryMonaco={handleRetryMonaco}
+          />
+        }
+      >
+        <Editor
+          key={retryNonce}
+          height="100%"
+          width="100%"
+          path={filePath || undefined}
+          language={language}
+          value={value}
+          theme="genesis-dark"
+          beforeMount={handleBeforeMount}
+          onMount={handleOnMount}
+          onChange={(val) => onChange(val ?? "")}
+          loading={<EditorLoadingSkeleton />}
+          options={{
+            readOnly,
+            wordWrap: wordWrap ? "on" : "off",
+            minimap: { enabled: minimap },
+            fontSize: 13,
+            lineHeight: 21,
+            fontFamily: "'JetBrains Mono', 'Fira Code', Menlo, Monaco, monospace",
+            fontLigatures: true,
+            cursorBlinking: "smooth",
+            cursorSmoothCaretAnimation: "on",
+            smoothScrolling: true,
+            renderLineHighlight: "all",
+            lineNumbers: "on",
+            lineNumbersMinChars: 3,
+            glyphMargin: false,
+            folding: true,
+            scrollBeyondLastLine: false,
+            automaticLayout: true,
+            tabSize: 2,
+            padding: { top: 12, bottom: 16 },
+          }}
+        />
+      </EditorErrorBoundary>
     </div>
   );
 }

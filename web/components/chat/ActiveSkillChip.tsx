@@ -34,10 +34,10 @@ export function ActiveSkillChip({
         <Sparkles className="w-3 h-3 shrink-0 text-fg-secondary" />
       )}
       <span className="font-mono text-2xs font-medium tracking-tight">
-        @{skillName}
+        {isAccentChip ? `/${skillName}` : `@${skillName}`}
       </span>
       {label && (
-        <span className="text-2xs text-fg-secondary">{label}</span>
+        <span className="font-sans text-2xs text-fg-secondary">{label}</span>
       )}
       <button
         type="button"

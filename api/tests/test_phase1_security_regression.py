@@ -1021,6 +1021,56 @@ def test_ssrf_guard_blocks_cgnat_aliyun_metadata_userinfo_backslash_and_port_zer
     assert validate_outbound_url("https://93.184.216.34/v1") == "https://93.184.216.34/v1"
 
 
+def test_ssrf_guard_proxy_fake_ip_policy(monkeypatch):
+    """回归验证：域名解析到代理 Fake-IP (198.18.0.0/15) 仅在桌面端/非生产环境或显式放行时通过，生产 Web 与字面 IP 仍拦截"""
+    monkeypatch.setattr(settings, "ALLOW_LOCAL_LLM_HOSTS", "")
+    monkeypatch.setattr(
+        "core.ssrf_guard._resolve_host_ips",
+        lambda host, port: ["198.18.0.37", "::ffff:198.18.0.38"],
+    )
+
+    # 1. 云端生产环境默认严格拦截 Fake-IP 域名
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "STANDALONE_MODE", False)
+    monkeypatch.setattr(settings, "ALLOW_PROXY_FAKE_IP", None)
+    with pytest.raises(AppException) as exc_prod:
+        validate_outbound_url("https://api.deepseek.com", allow_localhost_if_configured=True)
+    assert exc_prod.value.status_code == 403
+
+    # 2. 桌面单机模式自动放行域名解析出的 Fake-IP
+    monkeypatch.setattr(settings, "STANDALONE_MODE", True)
+    assert (
+        validate_outbound_url("https://api.deepseek.com", allow_localhost_if_configured=True)
+        == "https://api.deepseek.com"
+    )
+    # 字面 198.18.x.x IP 在桌面端依然阻断
+    with pytest.raises(AppException) as exc_literal:
+        validate_outbound_url("http://198.18.0.37/v1", allow_localhost_if_configured=True)
+    assert exc_literal.value.status_code == 403
+
+    # 3. 本地开发模式自动放行域名解析出的 Fake-IP
+    monkeypatch.setattr(settings, "STANDALONE_MODE", False)
+    monkeypatch.setattr(settings, "ENVIRONMENT", "development")
+    assert (
+        validate_outbound_url("https://api.deepseek.com", allow_localhost_if_configured=True)
+        == "https://api.deepseek.com"
+    )
+
+    # 4. 显式 ALLOW_PROXY_FAKE_IP=False 时即使在 development 也阻断
+    monkeypatch.setattr(settings, "ALLOW_PROXY_FAKE_IP", False)
+    with pytest.raises(AppException) as exc_disabled:
+        validate_outbound_url("https://api.deepseek.com", allow_localhost_if_configured=True)
+    assert exc_disabled.value.status_code == 403
+
+    # 5. 放行 Fake-IP 时，真实内网/回环/云元数据 IP 依然严格阻断
+    monkeypatch.setattr(settings, "ALLOW_PROXY_FAKE_IP", True)
+    for bad_ip in ("127.0.0.1", "10.0.0.1", "169.254.169.254", "100.100.100.200"):
+        monkeypatch.setattr("core.ssrf_guard._resolve_host_ips", lambda host, port, ip=bad_ip: [ip])
+        with pytest.raises(AppException) as exc_bad:
+            validate_outbound_url("https://evil.example", allow_localhost_if_configured=True)
+        assert exc_bad.value.status_code == 403
+
+
 @pytest.mark.anyio
 async def test_llm_adapter_blocks_env_key_exfil_and_db_ssrf_and_redirects(monkeypatch):
     """回归验证：LLMAdapter 严禁将服务端环境变量密钥外泄到不同源自定义 base_url，且出站前强制 SSRF 校验并禁止重定向"""

@@ -36,6 +36,10 @@ class Settings(BaseSettings):
         default="",
         description="显式放行的本地 LLM 主机白名单（如 localhost,127.0.0.1，用于本机 Ollama/vLLM）",
     )
+    ALLOW_PROXY_FAKE_IP: Optional[bool] = Field(
+        default=None,
+        description="是否放行域名 DNS 解析到代理 Fake-IP (198.18.0.0/15)；留空时仅在 STANDALONE_MODE 或非 production 环境自动放行",
+    )
 
     # Supabase Credentials (可选：单机桌面端可脱机运行)
     SUPABASE_URL: str = Field(

@@ -4,7 +4,7 @@ import React, { useState, useRef, useEffect } from "react";
 import { Pin, MoreHorizontal, Edit2, Trash2 } from "lucide-react";
 import { Session } from "@/types";
 import { useShallow } from "zustand/react/shallow";
-import { useSessionStore } from "@/stores/useSessionStore";
+import { useSessionStore, navigateToSession } from "@/stores/useSessionStore";
 import { useRouter, usePathname } from "next/navigation";
 
 interface SessionItemProps {
@@ -16,7 +16,6 @@ export function SessionItem({ session }: SessionItemProps) {
   const pathname = usePathname();
   const {
     activeSessionId,
-    setActiveSessionId,
     editingSessionId,
     setEditingSessionId,
     updateSessionTitle,
@@ -25,7 +24,6 @@ export function SessionItem({ session }: SessionItemProps) {
   } = useSessionStore(
     useShallow((s) => ({
       activeSessionId: s.activeSessionId,
-      setActiveSessionId: s.setActiveSessionId,
       editingSessionId: s.editingSessionId,
       setEditingSessionId: s.setEditingSessionId,
       updateSessionTitle: s.updateSessionTitle,
@@ -34,7 +32,9 @@ export function SessionItem({ session }: SessionItemProps) {
     }))
   );
 
-  const isActive = pathname.startsWith("/chat") && activeSessionId === session.id;
+  const isActive =
+    (pathname === "/" || pathname.startsWith("/chat")) &&
+    activeSessionId === session.id;
   const isEditing = editingSessionId === session.id;
 
   const [editTitle, setEditTitle] = useState(session.title);
@@ -72,8 +72,7 @@ export function SessionItem({ session }: SessionItemProps) {
 
   const handleSelect = () => {
     if (isEditing) return;
-    setActiveSessionId(session.id);
-    router.push(`/chat/${session.id}`);
+    navigateToSession(router, session.id, pathname);
   };
 
   const handleSaveRename = () => {

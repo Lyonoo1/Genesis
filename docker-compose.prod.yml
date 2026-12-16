@@ -32,6 +32,8 @@ services:
         - NEXT_PUBLIC_BASE_PATH=/genesis
     container_name: genesis-web
     restart: always
+    env_file:
+      - ./web/.env.runtime
     environment:
       - NODE_ENV=production
       - PORT=3000

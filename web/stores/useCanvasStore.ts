@@ -207,6 +207,7 @@ interface CanvasState {
   toggleMinimap: () => void;
   getActiveArtifact: () => CanvasArtifact | null;
   markSaved: () => void;
+  resetCanvasStore: () => void;
   saveToLocalDisk: (projectId?: string | null) => Promise<CanvasDiskSaveResult>;
 }
 
@@ -371,11 +372,11 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
       title.toLowerCase().endsWith(".md");
 
     set((state) => {
-      // 智能识别现有 Artifact：优先 params.id，其次匹配 filePath，再次匹配 title
+      // 智能识别现有 Artifact：优先 params.id，其次精确匹配 filePath；仅无 filePath 时才按 title 匹配
       let targetId = params.id || null;
       if (!targetId) {
         const foundEntry = Object.entries(state.artifacts).find(([, art]) => {
-          if (filePath && art.filePath === filePath) return true;
+          if (filePath) return art.filePath === filePath;
           if (title && art.title === title) return true;
           return false;
         });
@@ -682,6 +683,16 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
           },
         },
       };
+    }),
+
+  resetCanvasStore: () =>
+    set({
+      isOpen: false,
+      activeArtifactId: null,
+      openTabIds: [],
+      artifacts: {},
+      viewMode: "editor",
+      compareSnapshotIndex: null,
     }),
 
   saveToLocalDisk: async (projectId) => {
