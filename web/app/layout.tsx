@@ -2,6 +2,8 @@ import type { Metadata } from "next";
 import localFont from "next/font/local";
 import "./globals.css";
 import "@xterm/xterm/css/xterm.css";
+import { ThemeSynchronizer } from "@/components/theme/ThemeSynchronizer";
+import { ZERO_FOUC_THEME_SCRIPT } from "@/lib/themeScript";
 
 const geistSans = localFont({
   src: "./fonts/GeistVF.woff",
@@ -25,29 +27,26 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="zh-CN" data-density="comfortable" suppressHydrationWarning>
+    <html
+      lang="zh-CN"
+      data-theme="dark"
+      data-density="comfortable"
+      className={`${geistSans.variable} ${geistMono.variable} dark`}
+      suppressHydrationWarning
+    >
       <head>
+        <meta name="color-scheme" content="light dark" />
         <script
           dangerouslySetInnerHTML={{
-            __html: `
-              if (typeof window !== 'undefined') {
-                window.addEventListener('error', function(e) {
-                  if (e.message && (
-                    e.message.includes('ResizeObserver') ||
-                    e.message.includes('Hydration')
-                  )) {
-                    e.stopImmediatePropagation();
-                  }
-                });
-              }
-            `,
+            __html: ZERO_FOUC_THEME_SCRIPT,
           }}
         />
       </head>
       <body
-        className={`${geistSans.variable} ${geistMono.variable} font-sans bg-canvas text-[#ECECEE] antialiased`}
+        className="font-sans bg-canvas text-fg-primary antialiased"
         suppressHydrationWarning
       >
+        <ThemeSynchronizer />
         {children}
       </body>
     </html>

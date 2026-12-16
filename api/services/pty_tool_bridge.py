@@ -93,6 +93,7 @@ async def _exec_command_async(
     yield_time_ms: int = 5000,
     is_background: bool = False,
     emitter: Optional[EnvelopeEmitter] = None,
+    user_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """在持久化 PTY 终端会话中异步执行命令，带智能挂起检测与实时增量流广播"""
     pty_sid = (
@@ -102,7 +103,11 @@ async def _exec_command_async(
     )
 
     tm = TerminalManager.get_instance()
-    session = tm.get_or_create_session(session_id=pty_sid, cwd=workspace_root)
+    session = tm.get_or_create_session(
+        session_id=pty_sid,
+        cwd=workspace_root,
+        owner_user_id=user_id,
+    )
     session.ensure_event_loop()
 
     queue = session.subscribe()
@@ -206,11 +211,14 @@ async def _write_stdin_async(
     input_chars: str,
     yield_time_ms: int = 2000,
     emitter: Optional[EnvelopeEmitter] = None,
+    user_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """向指定 PTY 终端注入按键流并收集后续输出回显"""
     sid = str(session_id)
     tm = TerminalManager.get_instance()
-    session = tm.get_session(sid) or tm.get_session(f"pty_{sid}")
+    session = tm.get_session(sid, owner_user_id=user_id) or tm.get_session(
+        f"pty_{sid}", owner_user_id=user_id
+    )
     if not session or not session.is_alive():
         return {
             "success": False,
@@ -293,6 +301,7 @@ def exec_command(
     yield_time_ms: int = 5000,
     is_background: bool = False,
     emitter: Optional[EnvelopeEmitter] = None,
+    user_id: Optional[str] = None,
 ) -> Any:
     """执行交互式 PTY 命令原语（双模兼容同步与异步执行上下文）"""
     try:
@@ -308,6 +317,7 @@ def exec_command(
             yield_time_ms=yield_time_ms,
             is_background=is_background,
             emitter=emitter,
+            user_id=user_id,
         )
     else:
         return asyncio.run(
@@ -318,6 +328,7 @@ def exec_command(
                 yield_time_ms=yield_time_ms,
                 is_background=is_background,
                 emitter=emitter,
+                user_id=user_id,
             )
         )
 
@@ -327,6 +338,7 @@ def write_stdin(
     input_chars: str,
     yield_time_ms: int = 2000,
     emitter: Optional[EnvelopeEmitter] = None,
+    user_id: Optional[str] = None,
 ) -> Any:
     """向交互式 PTY 注入按键原语（双模兼容同步与异步执行上下文）"""
     try:
@@ -340,6 +352,7 @@ def write_stdin(
             input_chars=input_chars,
             yield_time_ms=yield_time_ms,
             emitter=emitter,
+            user_id=user_id,
         )
     else:
         return asyncio.run(
@@ -348,6 +361,7 @@ def write_stdin(
                 input_chars=input_chars,
                 yield_time_ms=yield_time_ms,
                 emitter=emitter,
+                user_id=user_id,
             )
         )
 
@@ -366,6 +380,7 @@ async def _handle_pty_exec_command(
     workspace_root: str,
     tc_args: dict[str, Any],
     session_id: Optional[str] = None,
+    user_id: Optional[str] = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     cmd = tc_args.get("cmd") or tc_args.get("command") or ""
@@ -379,6 +394,7 @@ async def _handle_pty_exec_command(
         yield_time_ms=yield_time_ms,
         is_background=is_background,
         emitter=emitter,
+        user_id=user_id,
     )
     if inspect.isawaitable(res):
         return await res
@@ -388,7 +404,7 @@ async def _handle_pty_exec_command(
 @tool_registry.register(
     name="workspace__write_stdin",
     mutating=True,
-    requires_approval=False,
+    requires_approval=True,
     timeout_sec=30.0,
     supports_bridge=True,
 )
@@ -396,9 +412,23 @@ async def _handle_pty_write_stdin(
     workspace_root: str,
     tc_args: dict[str, Any],
     session_id: Optional[str] = None,
+    user_id: Optional[str] = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    sid = tc_args.get("session_id") or session_id or "default"
+    requested_sid = str(tc_args.get("session_id") or "").strip()
+    current_sid = str(session_id or "").strip()
+    if current_sid and requested_sid:
+        allowed_sids = {
+            current_sid,
+            current_sid[4:] if current_sid.startswith("pty_") else f"pty_{current_sid}",
+        }
+        if requested_sid not in allowed_sids:
+            return {
+                "success": False,
+                "error": f"安全策略拦截：禁止跨会话向目标 PTY '{requested_sid}' 写入输入流",
+                "session_id": requested_sid,
+            }
+    sid = current_sid or requested_sid or "default"
     input_chars = tc_args.get("input_chars") or tc_args.get("input") or ""
     yield_time_ms = int(tc_args.get("yield_time_ms", 2000))
     emitter = kwargs.get("emitter")
@@ -407,6 +437,7 @@ async def _handle_pty_write_stdin(
         input_chars=input_chars,
         yield_time_ms=yield_time_ms,
         emitter=emitter,
+        user_id=user_id,
     )
     if inspect.isawaitable(res):
         return await res

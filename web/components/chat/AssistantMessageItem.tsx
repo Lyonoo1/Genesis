@@ -1,16 +1,17 @@
 "use client";
 
-import React from "react";
+import React, { useCallback } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { Message } from "@/types";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { ThinkingPulse } from "./ThinkingPulse";
 import { ThinkingAccordion } from "./ThinkingAccordion";
 import { AssistantActionBar } from "./AssistantActionBar";
-import { ToolCallsGroup } from "./ToolCallsGroup";
 import { ActionTimeline } from "./ActionTimeline";
 import { InMessageTodoPill } from "./InMessageTodoPill";
 import { FileChangesCard } from "./FileChangesCard";
 import { WebPreviewCard } from "./WebPreviewCard";
+import { Button } from "@/components/ui";
 import { useChatStore } from "@/stores/useChatStore";
 import { DiffFileItem } from "@/stores/useWorkbenchStore";
 
@@ -46,19 +47,29 @@ function scoreUrl(urlStr: string): number {
   }
 }
 
+function parseToolOutputRecord(output: unknown): Record<string, unknown> | null {
+  if (typeof output === "object" && output !== null && !Array.isArray(output)) {
+    return output as Record<string, unknown>;
+  }
+  if (typeof output === "string") {
+    try {
+      const parsed: unknown = JSON.parse(output);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 function extractMessagePreviewUrls(message: Message): string[] {
   const urls = new Set<string>();
 
   if (message.raw_tool_calls) {
     for (const tc of message.raw_tool_calls) {
-      let out: Record<string, any> | null = null;
-      if (typeof tc.output === "object" && tc.output !== null) {
-        out = tc.output as Record<string, any>;
-      } else if (typeof tc.output === "string") {
-        try {
-          out = JSON.parse(tc.output);
-        } catch {}
-      }
+      const out = parseToolOutputRecord(tc.output);
 
       if (out?.url && typeof out.url === "string") {
         urls.add(out.url.replace("://0.0.0.0", "://localhost"));
@@ -67,9 +78,12 @@ function extractMessagePreviewUrls(message: Message): string[] {
         urls.add(out.detected_url.replace("://0.0.0.0", "://localhost"));
       }
 
+      const recentLogs = Array.isArray(out?.recent_logs)
+        ? out.recent_logs.filter((item): item is string => typeof item === "string").join("\n")
+        : "";
       const combinedLogs = [
-        out?.stdout,
-        out?.recent_logs ? out.recent_logs.join("\n") : "",
+        typeof out?.stdout === "string" ? out.stdout : "",
+        recentLogs,
       ]
         .filter(Boolean)
         .join("\n");
@@ -116,29 +130,28 @@ function extractMessageFileDiffs(message: Message): DiffFileItem[] {
       tc.name.includes("create_file");
     if (!isFileTool) continue;
 
-    let out: Record<string, any> | null = null;
-    if (typeof tc.output === "object" && tc.output !== null) {
-      out = tc.output as Record<string, any>;
-    } else if (typeof tc.output === "string") {
-      try {
-        out = JSON.parse(tc.output);
-      } catch {}
-    }
+    const out = parseToolOutputRecord(tc.output);
 
-    const path = (out?.path || tc.args?.path) as string | undefined;
+    const path = (
+      typeof out?.path === "string"
+        ? out.path
+        : typeof tc.args?.path === "string"
+        ? tc.args.path
+        : undefined
+    );
     if (!path) continue;
 
     let adds = 0;
     let dels = 0;
     if (typeof out?.additions === "number") {
       adds = out.additions;
-    } else if (out?.diff && typeof out.diff === "string") {
+    } else if (typeof out?.diff === "string") {
       adds = (out.diff.match(/^\+[^+]/gm) || []).length;
     }
 
     if (typeof out?.deletions === "number") {
       dels = out.deletions;
-    } else if (out?.diff && typeof out.diff === "string") {
+    } else if (typeof out?.diff === "string") {
       dels = (out.diff.match(/^-[^-]/gm) || []).length;
     }
 
@@ -153,12 +166,22 @@ function extractMessageFileDiffs(message: Message): DiffFileItem[] {
 
     map.set(path, {
       path,
-      name: (out?.name as string) || path.split("/").pop() || "file",
+      name: (typeof out?.name === "string" ? out.name : "") || path.split("/").pop() || "file",
       additions: adds,
       deletions: dels,
-      originalContent: (out?.original_content as string) || "",
-      modifiedContent: (out?.modified_content as string) || (tc.args?.content as string) || "",
-      unifiedDiff: (out?.diff || out?.unified_diff as string) || "",
+      originalContent: typeof out?.original_content === "string" ? out.original_content : "",
+      modifiedContent:
+        typeof out?.modified_content === "string"
+          ? out.modified_content
+          : typeof tc.args?.content === "string"
+          ? tc.args.content
+          : "",
+      unifiedDiff:
+        typeof out?.diff === "string"
+          ? out.diff
+          : typeof out?.unified_diff === "string"
+          ? out.unified_diff
+          : "",
       ...(realPatchId ? { patchId: realPatchId, patch_id: realPatchId } : {}),
     });
   }
@@ -166,8 +189,15 @@ function extractMessageFileDiffs(message: Message): DiffFileItem[] {
   return Array.from(map.values());
 }
 
-export function AssistantMessageItem({ message }: AssistantMessageItemProps) {
-  const { regenerateAssistantMessage, sendStreamMessage } = useChatStore();
+export const AssistantMessageItem = React.memo(function AssistantMessageItem({
+  message,
+}: AssistantMessageItemProps) {
+  const { regenerateAssistantMessage, sendStreamMessage } = useChatStore(
+    useShallow((s) => ({
+      regenerateAssistantMessage: s.regenerateAssistantMessage,
+      sendStreamMessage: s.sendStreamMessage,
+    }))
+  );
 
   const isGeneratingWithoutContent =
     message.status === "streaming" && !message.content && !message.reasoning_content;
@@ -203,13 +233,16 @@ export function AssistantMessageItem({ message }: AssistantMessageItemProps) {
   const fileDiffs = React.useMemo(() => extractMessageFileDiffs(message), [message]);
   const sortedPreviewUrls = React.useMemo(() => extractMessagePreviewUrls(message), [message]);
   const primaryPreviewUrl = sortedPreviewUrls[0];
-  const secondaryPreviewUrls = sortedPreviewUrls.slice(1);
+  const secondaryPreviewUrls = React.useMemo(
+    () => sortedPreviewUrls.slice(1),
+    [sortedPreviewUrls]
+  );
 
-  const handleRegenerate = () => {
+  const handleRegenerate = useCallback(() => {
     regenerateAssistantMessage(message.session_id, message.id);
-  };
+  }, [regenerateAssistantMessage, message.session_id, message.id]);
 
-  const handleContinueTask = () => {
+  const handleContinueTask = useCallback(() => {
     if (!message.session_id) return;
     sendStreamMessage(
       message.session_id,
@@ -218,9 +251,9 @@ export function AssistantMessageItem({ message }: AssistantMessageItemProps) {
       null,
       "act"
     );
-  };
+  }, [sendStreamMessage, message.session_id]);
 
-  const handleSummarizeProgress = () => {
+  const handleSummarizeProgress = useCallback(() => {
     if (!message.session_id) return;
     sendStreamMessage(
       message.session_id,
@@ -229,7 +262,7 @@ export function AssistantMessageItem({ message }: AssistantMessageItemProps) {
       null,
       "act"
     );
-  };
+  }, [sendStreamMessage, message.session_id]);
 
   const todoToolCall = React.useMemo(() => {
     if (!message.raw_tool_calls) return null;
@@ -239,7 +272,7 @@ export function AssistantMessageItem({ message }: AssistantMessageItemProps) {
   }, [message.raw_tool_calls]);
 
   return (
-    <div className="my-6 space-y-2 select-text">
+    <div className="space-y-2 select-text">
       {/* 1. 思考等待脉冲动效 (在尚未收到任何思考文字或正文前展示) */}
       {isGeneratingWithoutContent && <ThinkingPulse createdAt={message.created_at} />}
 
@@ -271,7 +304,7 @@ export function AssistantMessageItem({ message }: AssistantMessageItemProps) {
 
       {/* 4. 智性流式正文渲染 */}
       {cleanContent && (
-        <div className="text-genesis-primary/95">
+        <div className="text-fg-primary">
           <MarkdownRenderer
             content={cleanContent}
             isStreaming={message.status === "streaming"}
@@ -279,41 +312,48 @@ export function AssistantMessageItem({ message }: AssistantMessageItemProps) {
         </div>
       )}
 
-      {/* 4.5 系统智能护栏提示卡（带「继续执行」「总结进展」可操作出口，绝不甩开发者黑话） */}
+      {/* 4.5 系统智能护栏提示卡（Precision Graphite 极简左侧语义条） */}
       {effectiveNotice && (
         <div
-          className={`mt-3 rounded-xl border px-3.5 py-3 text-xs space-y-2.5 ${
+          className={`mt-3 rounded-card bg-surface border border-hairline border-l-2 px-3.5 py-2.5 text-xs space-y-2 ${
             effectiveNotice.level === "error"
-              ? "bg-rose-950/25 border-rose-500/30 text-rose-200"
+              ? "border-l-status-danger"
               : effectiveNotice.level === "info"
-              ? "bg-blue-950/20 border-blue-500/25 text-blue-200"
-              : "bg-amber-950/20 border-amber-500/25 text-amber-200"
+              ? "border-l-accent"
+              : "border-l-status-warning"
           }`}
         >
           <div className="space-y-0.5">
-            <div className="font-medium">{effectiveNotice.message}</div>
+            <div className="font-medium text-fg-primary flex items-center gap-1.5">
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  effectiveNotice.level === "error"
+                    ? "bg-status-danger"
+                    : effectiveNotice.level === "info"
+                    ? "bg-accent"
+                    : "bg-status-warning"
+                }`}
+              />
+              <span>{effectiveNotice.message}</span>
+            </div>
             {effectiveNotice.detail && (
-              <div className="text-[11px] opacity-80 leading-relaxed">
+              <div className="text-2xs text-fg-secondary leading-relaxed pl-3">
                 {effectiveNotice.detail}
               </div>
             )}
           </div>
           {effectiveNotice.can_continue && isTurnSettled && (
-            <div className="flex items-center flex-wrap gap-2 pt-0.5">
-              <button
-                type="button"
-                onClick={handleContinueTask}
-                className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/35 text-amber-100 font-medium transition-colors cursor-pointer"
-              >
+            <div className="flex items-center flex-wrap gap-1.5 pl-3">
+              <Button variant="primary" size="sm" onClick={handleContinueTask}>
                 继续执行
-              </button>
-              <button
-                type="button"
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
                 onClick={handleSummarizeProgress}
-                className="px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.1] text-zinc-200 transition-colors cursor-pointer"
               >
                 先总结当前发现
-              </button>
+              </Button>
             </div>
           )}
         </div>
@@ -343,4 +383,4 @@ export function AssistantMessageItem({ message }: AssistantMessageItemProps) {
       )}
     </div>
   );
-}
+});

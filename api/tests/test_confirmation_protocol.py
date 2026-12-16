@@ -532,15 +532,24 @@ async def test_chat_service_ask_user_quota_short_circuit(tmp_path):
 
 @pytest.mark.anyio
 async def test_approve_and_grants_http_endpoints():
+    from core.sqlite_db import db_upsert_session, init_sqlite_db
+    from routers.auth import _create_jwt
+
+    init_sqlite_db()
+    uid = "00000000-0000-0000-0000-000000000001"
     sid = "sess_http_1"
+    db_upsert_session({"id": sid, "user_id": uid, "title": "approve test"})
     permission_manager.cleanup_session(sid)
 
+    token = _create_jwt(uid, "developer@genesis.local", "developer")
+    headers = {"Authorization": f"Bearer {token}"}
     client = TestClient(app)
 
     # 1. 新协议 approve + session grant
     fut1 = permission_manager.register(sid, "cf_t1", expected_scope_signature="bash:pnpm build")
     resp = client.post(
         f"/api/chat/{sid}/approve",
+        headers=headers,
         json={
             "request_id": "cf_t1",
             "kind": "tool_approval",
@@ -555,7 +564,7 @@ async def test_approve_and_grants_http_endpoints():
     assert (await fut1)["decision"] == "approved"
 
     # 2. 查询 grants
-    g_resp = client.get(f"/api/chat/{sid}/grants")
+    g_resp = client.get(f"/api/chat/{sid}/grants", headers=headers)
     assert g_resp.status_code == 200
     assert g_resp.json()["grants"] == ["bash:pnpm build"]
 
@@ -563,6 +572,7 @@ async def test_approve_and_grants_http_endpoints():
     fut2 = permission_manager.register(sid, "cf_legacy_2")
     legacy_resp = client.post(
         f"/api/chat/{sid}/approve",
+        headers=headers,
         json={"tool_call_id": "legacy_2", "approved": False},
     )
     assert legacy_resp.status_code == 200
@@ -570,7 +580,7 @@ async def test_approve_and_grants_http_endpoints():
     assert (await fut2)["decision"] == "rejected"
 
     # 4. 清空 grants
-    del_resp = client.delete(f"/api/chat/{sid}/grants")
+    del_resp = client.delete(f"/api/chat/{sid}/grants", headers=headers)
     assert del_resp.status_code == 200
     assert del_resp.json()["grants"] == []
     assert permission_manager.list_grants(sid) == []

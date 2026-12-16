@@ -154,7 +154,7 @@ class MockSkillEngine(SkillEngine):
 
 
 class MockMcpClientManager(McpClientManager):
-    async def call_tool(self, config: dict[str, Any], tool_name: str, arguments: dict[str, Any]):
+    async def call_tool(self, connection: dict[str, Any], tool_name: str, arguments: dict[str, Any]):
         return {"output": "mcp_tool_ok", "tool": tool_name, "args": arguments}
 
 

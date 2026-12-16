@@ -76,10 +76,33 @@ def test_spa_static_serving(tmp_path, monkeypatch):
     assert res_api_404.status_code == 404
 
 
-def test_silent_login_endpoint():
-    """验证桌面端静默免密登录接口正常分发 JWT 令牌"""
+def test_silent_login_endpoint(monkeypatch):
+    """验证桌面端静默免密登录接口在 STANDALONE_MODE + IPC Secret 校验下正常分发 JWT，否则返回 403"""
+    from core.config import settings
+
     client = TestClient(app)
-    res = client.post("/api/auth/silent-login")
+
+    # 非桌面端或未提供 IPC Secret 时应返回 403
+    monkeypatch.setattr(settings, "STANDALONE_MODE", False)
+    monkeypatch.setattr(settings, "GENESIS_IPC_SECRET", "")
+    assert client.post("/api/auth/silent-login").status_code == 403
+
+    # 桌面端开启 STANDALONE_MODE 且携带正确 IPC Secret 放行
+    monkeypatch.setattr(settings, "STANDALONE_MODE", True)
+    monkeypatch.setattr(settings, "GENESIS_IPC_SECRET", "desktop-test-ipc-secret-32-bytes-ok")
+    assert client.post("/api/auth/silent-login").status_code == 403
+    assert (
+        client.post(
+            "/api/auth/silent-login",
+            headers={"X-Genesis-IPC-Secret": "wrong-secret"},
+        ).status_code
+        == 403
+    )
+
+    res = client.post(
+        "/api/auth/silent-login",
+        headers={"X-Genesis-IPC-Secret": "desktop-test-ipc-secret-32-bytes-ok"},
+    )
     assert res.status_code == 200
     data = res.json()
     assert "access_token" in data
@@ -111,15 +134,21 @@ def test_workspace_tree_limit_and_filter(tmp_path):
 
 def test_workspace_file_read_and_write(tmp_path, monkeypatch):
     """验证工作区文件读写 API 完整流程"""
-    from routers.workspace import build_file_tree
+    from core.config import settings
 
     ws_dir = tmp_path / "rw_workspace"
     ws_dir.mkdir()
     monkeypatch.setenv("WORKSPACE_ROOT", str(ws_dir))
+    monkeypatch.setattr(settings, "STANDALONE_MODE", True)
+    monkeypatch.setattr(settings, "GENESIS_IPC_SECRET", "desktop-test-ipc-secret-32-bytes-ok")
 
     client = TestClient(app)
     # 获取静默登录凭证
-    login_res = client.post("/api/auth/silent-login")
+    login_res = client.post(
+        "/api/auth/silent-login",
+        headers={"X-Genesis-IPC-Secret": "desktop-test-ipc-secret-32-bytes-ok"},
+    )
+    assert login_res.status_code == 200
     token = login_res.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 

@@ -24,54 +24,78 @@ async def bridge_websocket_tunnel(
     token: Optional[str] = Query(default=None),
 ):
     """本地 Bridge 反向 WebSocket 隧道入口：
-    由访客本地终端执行 npx genesis-bridge 发起出站连接 (WSS/WS)，
-    通过 JWT Token 鉴权后绑定当前用户，实现无公网 IP、无 NAT 穿透的本地文件与 Shell 代理。
+    支持通过首帧 bridge_hello.token（推荐）或握手 Header/Query 完成 JWT 鉴权后绑定当前用户。
     """
-    if not token:
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-        return
+    from core.security import _extract_ws_handshake_token, verify_jwt_token
 
-    try:
-        user = await get_current_user(authorization=f"Bearer {token}")
-    except Exception as e:
-        logger.warning("本地 Bridge 鉴权失败: %s", e)
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-        return
+    handshake_token, subprotocol = _extract_ws_handshake_token(
+        websocket, query_token=token
+    )
+    user: Optional[AuthenticatedUser] = None
+    if handshake_token:
+        try:
+            user = verify_jwt_token(handshake_token)
+        except Exception as e:
+            logger.warning("本地 Bridge 握手鉴权失败: %s", e)
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
 
-    await websocket.accept()
+    await websocket.accept(subprotocol=subprotocol)
     manager = BridgeManager.get_instance()
+    registered_uid: Optional[str] = None
 
     try:
-        # 等待本地客户端发送握手握包 Hello Handshake
+        # 等待本地客户端发送握手首帧 Hello Handshake（可携带一次性/短生命周期 token）
         raw_hello = await asyncio.wait_for(websocket.receive_text(), timeout=10.0)
         hello_data = json.loads(raw_hello)
-        if hello_data.get("type") != "bridge_hello":
+        if not isinstance(hello_data, dict) or hello_data.get("type") != "bridge_hello":
             await websocket.close(code=status.WS_1003_UNSUPPORTED_DATA)
             return
 
+        if user is None:
+            frame_token = str(hello_data.get("token") or "").strip()
+            if not frame_token:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+            try:
+                user = verify_jwt_token(frame_token)
+            except Exception as e:
+                logger.warning("本地 Bridge 首帧鉴权失败: %s", e)
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+
+        registered_uid = str(user.id)
         meta = hello_data.get("metadata", {})
-        manager.register(user_id=str(user.id), ws=websocket, metadata=meta)
+        prev_ws = manager.register(user_id=registered_uid, ws=websocket, metadata=meta)
+        if prev_ws is not None:
+            try:
+                await prev_ws.close(code=1000, reason="replaced by new bridge connection")
+            except Exception:
+                pass
 
         # 回送握手确认
         await websocket.send_text(
             json.dumps({
                 "type": "bridge_ready",
-                "user_id": str(user.id),
+                "user_id": registered_uid,
                 "message": "Genesis 云端网关已成功建立本地 Bridge 隧道连接",
             })
         )
 
-        # 持续监听本地客户端传回的 RPC 执行结果
+        # 持续监听本地客户端传回的 RPC 执行结果与心跳
         while True:
             text = await websocket.receive_text()
-            manager.handle_incoming_message(str(user.id), text)
+            reply = manager.handle_incoming_message(registered_uid, text)
+            if reply is not None:
+                await websocket.send_text(json.dumps(reply))
 
     except (WebSocketDisconnect, asyncio.CancelledError):
         pass
     except Exception as e:
         logger.error("本地 Bridge 隧道会话异常中断: %s", e)
     finally:
-        manager.unregister(str(user.id))
+        if registered_uid:
+            manager.unregister(registered_uid, ws=websocket)
         try:
             await websocket.close()
         except Exception:

@@ -7,7 +7,11 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     globals: true,
-    include: ["components/agent-confirmation/__tests__/**/*.spec.{ts,tsx}"],
+    include: [
+      "components/agent-confirmation/__tests__/**/*.spec.{ts,tsx}",
+      "lib/__tests__/**/*.spec.{ts,tsx}",
+      "stores/__tests__/**/*.spec.{ts,tsx}",
+    ],
   },
   resolve: {
     alias: {

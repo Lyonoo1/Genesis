@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from uuid import UUID
 from pydantic import BaseModel, Field
 
@@ -40,6 +40,19 @@ class SteeringRequest(BaseModel):
     preempt: bool = Field(
         default=True, description="是否微秒级抢占中断当前正在执行的流或慢工具"
     )
+
+
+class AttachedContextItem(BaseModel):
+    """前端 @ 多源上下文胶囊 / 编辑器 ⌘L 选区入参"""
+
+    id: str
+    kind: Literal["file", "folder", "git-diff", "terminal", "selection", "skill", "mcp"]
+    label: str
+    path: Optional[str] = None
+    start_line: Optional[int] = Field(default=None, ge=1)
+    end_line: Optional[int] = Field(default=None, ge=1)
+    content: Optional[str] = None
+    meta: Optional[dict[str, Any]] = None
 
 
 class ChatRequest(BaseModel):
@@ -88,6 +101,14 @@ class ChatRequest(BaseModel):
     allow_ask_user: bool = Field(
         default=True,
         description="是否允许 Agent 在必要时主动发起澄清提问 (agent__ask_user)",
+    )
+    swarm_mode: bool = Field(
+        default=False,
+        description="是否开启 @swarm 多智能体并行协同编排协议",
+    )
+    attached_contexts: list[AttachedContextItem] = Field(
+        default_factory=list,
+        description="当前轮次附加的多源上下文胶囊列表",
     )
 
 

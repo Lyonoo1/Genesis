@@ -11,6 +11,7 @@ import {
   Loader2,
   Check,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useChatStore, QueuedSteeringItem } from "@/stores/useChatStore";
 
 interface SteeringQueueDrawerProps {
@@ -28,7 +29,15 @@ export function SteeringQueueDrawer({
     removeSteeringItem,
     clearSteeringQueue,
     reorderSteeringQueue,
-  } = useChatStore();
+  } = useChatStore(
+    useShallow((s) => ({
+      steeringQueueBySession: s.steeringQueueBySession,
+      guideSteeringItem: s.guideSteeringItem,
+      removeSteeringItem: s.removeSteeringItem,
+      clearSteeringQueue: s.clearSteeringQueue,
+      reorderSteeringQueue: s.reorderSteeringQueue,
+    }))
+  );
 
   const [activeMenuId, setActiveMenuId] = useState<string | null>(null);
   const [guidingId, setGuidingId] = useState<string | null>(null);

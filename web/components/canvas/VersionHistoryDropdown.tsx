@@ -10,6 +10,7 @@ import {
   Clock,
   ChevronDown,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { CanvasSnapshot, useCanvasStore } from "@/stores/useCanvasStore";
 
 interface VersionHistoryDropdownProps {
@@ -31,7 +32,14 @@ export function VersionHistoryDropdown({
     setCompareSnapshotIndex,
     setViewMode,
     createSnapshot,
-  } = useCanvasStore();
+  } = useCanvasStore(
+    useShallow((s) => ({
+      restoreSnapshot: s.restoreSnapshot,
+      setCompareSnapshotIndex: s.setCompareSnapshotIndex,
+      setViewMode: s.setViewMode,
+      createSnapshot: s.createSnapshot,
+    }))
+  );
 
   const currentSnapshot = snapshots[currentIndex] || snapshots[0];
 

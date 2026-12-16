@@ -95,3 +95,23 @@ export interface McpConnection {
   enabled: boolean;
   created_at: string;
 }
+
+export type AttachedContextKind =
+  | "file"
+  | "folder"
+  | "git-diff"
+  | "terminal"
+  | "selection"
+  | "skill"
+  | "mcp";
+
+export interface AttachedContextItem {
+  id: string;
+  kind: AttachedContextKind;
+  label: string;
+  path?: string;
+  start_line?: number;
+  end_line?: number;
+  content?: string;
+  meta?: Record<string, unknown>;
+}

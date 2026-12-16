@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import shlex
 from pathlib import Path
 from typing import Any, Optional
 
@@ -40,7 +41,7 @@ class PermissionMode:
         return cls.ACCEPT_EDITS
 
 
-# 保守只读命令首词白名单（不含写文件/安装依赖/修改仓库状态的命令）
+# 保守只读命令首词白名单（已移除 env/printenv 等易泄漏或可提权指令，对 find/sort/git 另做参数级拦截）
 _READ_ONLY_SINGLE_COMMANDS = {
     "ls",
     "ll",
@@ -65,8 +66,6 @@ _READ_ONLY_SINGLE_COMMANDS = {
     "type",
     "echo",
     "printf",
-    "env",
-    "printenv",
     "whoami",
     "uname",
     "date",
@@ -106,8 +105,47 @@ _READ_ONLY_GIT_SUBCOMMANDS = {
 
 _VERSION_CHECK_COMMANDS = {"node", "npm", "pnpm", "yarn", "python", "python3", "uv", "rustc", "cargo", "go"}
 
+# 禁止生成宽泛前缀放行规则的通用解释器/Shell/提权包装器
+_UNSAFE_SCOPE_PREFIX_COMMANDS = {
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "fish",
+    "ksh",
+    "csh",
+    "tcsh",
+    "python",
+    "python2",
+    "python3",
+    "node",
+    "deno",
+    "bun",
+    "perl",
+    "ruby",
+    "php",
+    "lua",
+    "awk",
+    "gawk",
+    "sed",
+    "eval",
+    "exec",
+    "env",
+    "xargs",
+    "sudo",
+    "su",
+    "doas",
+    "nohup",
+    "timeout",
+    "powershell",
+    "pwsh",
+    "cmd",
+    "cmd.exe",
+}
+_PYTHON_VERSIONED_RE = re.compile(r"^python\d+(?:\.\d+)*$", re.IGNORECASE)
+
 _SHELL_WRITE_OPERATORS = re.compile(r"(?:>>?|\$\(|`|<\(|>\()")
-_SHELL_SEGMENT_SPLIT = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
+_SHELL_SEGMENT_SPLIT = re.compile(r"\s*(?:&&|\|\||[;&|\r\n])\s*")
 _ENV_ASSIGN_TOKEN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 
 _FILE_MUTATION_TOOLS = {
@@ -117,12 +155,33 @@ _FILE_MUTATION_TOOLS = {
     "edit_file",
 }
 _SHELL_EXEC_TOOLS = {"workspace__execute_command", "workspace__exec_command"}
+_HIGH_RISK_CONTROL_TOOLS = {"workspace__write_stdin", "workspace__stop_process"}
+_SUBAGENT_SPAWN_TOOLS = {"workspace__spawn_agent"}
 
 
 def _extract_command(tool_name: str, args: dict[str, Any]) -> str:
     if tool_name == "workspace__exec_command":
         return str(args.get("cmd") or args.get("command") or "").strip()
     return str(args.get("command") or args.get("cmd") or "").strip()
+
+
+def _strip_cmd_path(token: str) -> str:
+    """去除可执行文件路径前缀（如 /bin/rm -> rm）"""
+    cleaned = (token or "").strip().strip("'\"")
+    if "/" in cleaned or "\\" in cleaned:
+        cleaned = os.path.basename(cleaned.replace("\\", "/"))
+    return cleaned.lower()
+
+
+def _split_shell_segments(cmd: str) -> list[str]:
+    return [seg.strip() for seg in _SHELL_SEGMENT_SPLIT.split(cmd or "") if seg.strip()]
+
+
+def _tokenize_segment(seg: str) -> list[str]:
+    try:
+        return shlex.split(seg, posix=True)
+    except ValueError:
+        return seg.split()
 
 
 def is_read_only_command(cmd: str) -> bool:
@@ -133,32 +192,66 @@ def is_read_only_command(cmd: str) -> bool:
     if _SHELL_WRITE_OPERATORS.search(cleaned):
         return False
 
-    segments = [seg.strip() for seg in _SHELL_SEGMENT_SPLIT.split(cleaned) if seg.strip()]
+    segments = _split_shell_segments(cleaned)
     if not segments:
         return False
 
     for seg in segments:
-        tokens = seg.split()
+        tokens = _tokenize_segment(seg)
         # 跳过前导环境变量赋值如 FOO=1 ls
         idx = 0
         while idx < len(tokens) and _ENV_ASSIGN_TOKEN.match(tokens[idx]):
             idx += 1
         if idx >= len(tokens):
             return False
-        head = tokens[idx]
+        head = _strip_cmd_path(tokens[idx])
         rest = tokens[idx + 1 :]
 
         if head in _READ_ONLY_SINGLE_COMMANDS:
-            # 拦截 find -delete / find -exec
-            if head == "find" and any(t in ("-delete", "-exec", "-execdir") for t in rest):
+            # 拦截 find 可写/执行选项：-delete/-exec/-execdir/-ok/-okdir/-fprint/-fprint0/-fprintf/-fls
+            if head == "find" and any(
+                t in ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls")
+                for t in rest
+            ):
+                return False
+            # 拦截 sort -o / --output 写文件
+            if head == "sort" and any(
+                t == "-o" or t.startswith("-o") or t == "--output" or t.startswith("--output=")
+                for t in rest
+            ):
+                return False
+            # 拦截 rg --pre 预处理器任意命令执行
+            if head == "rg" and any(
+                t == "--pre" or t.startswith("--pre=") for t in rest
+            ):
                 return False
             continue
 
         if head == "git":
             if not rest:
                 continue
+            # 拦截 git -c / -c<kv> / --config-env / --git-dir / --work-tree / --upload-pack / --exec-path 等可注入外部命令的全局选项
+            if any(
+                t == "-c"
+                or (t.startswith("-c") and not t.startswith("--"))
+                or t == "--config-env"
+                or t.startswith("--config-env=")
+                or t == "--git-dir"
+                or t.startswith("--git-dir=")
+                or t == "--work-tree"
+                or t.startswith("--work-tree=")
+                or t.startswith("--upload-pack")
+                or t.startswith("--exec-path")
+                for t in rest
+            ):
+                return False
             sub = rest[0]
             if sub in _READ_ONLY_GIT_SUBCOMMANDS:
+                if sub == "diff" and any(
+                    t == "--output" or t.startswith("--output=") or t == "--ext-diff"
+                    for t in rest[1:]
+                ):
+                    return False
                 continue
             if sub == "branch" and not any(
                 t in ("-d", "-D", "--delete", "-m", "-M", "-c", "-C") for t in rest[1:]
@@ -176,7 +269,12 @@ def is_read_only_command(cmd: str) -> bool:
     return True
 
 
-_SHELL_SCOPE_UNSAFE_OPERATORS = re.compile(r"(?:&&|\|\||[;|<>`\n]|\$\()")
+_SHELL_SCOPE_UNSAFE_OPERATORS = re.compile(r"(?:&&|\|\||[;&|<>`\r\n]|\$\()")
+
+
+def _is_generic_interpreter_or_shell(token: str) -> bool:
+    name = _strip_cmd_path(token)
+    return name in _UNSAFE_SCOPE_PREFIX_COMMANDS or bool(_PYTHON_VERSIONED_RE.match(name))
 
 
 def build_scope_signature(
@@ -186,9 +284,14 @@ def build_scope_signature(
 ) -> Optional[str]:
     """后端唯一权威的 scope_signature 生成函数。
 
-    删除类、敏感路径、越权路径、高危破坏性命令及复合/重定向 Shell 命令一律返回 None（禁止会话级放行）。
+    删除类、敏感路径、越权路径、高危控制工具、通用解释器/Shell 以及复合/重定向命令
+    一律返回 None（禁止会话级宽泛放行，强制单次审批）。
     """
-    if tool_name == "workspace__delete_file":
+    if (
+        tool_name == "workspace__delete_file"
+        or tool_name in _HIGH_RISK_CONTROL_TOOLS
+        or tool_name in _SUBAGENT_SPAWN_TOOLS
+    ):
         return None
 
     if tool_name in _FILE_MUTATION_TOOLS:
@@ -212,8 +315,16 @@ def build_scope_signature(
             or _SHELL_SCOPE_UNSAFE_OPERATORS.search(cmd)
         ):
             return None
-        tokens = cmd.split()
-        return f"bash:{' '.join(tokens[:2])}" if tokens else None
+        tokens = _tokenize_segment(cmd)
+        idx = 0
+        while idx < len(tokens) and _ENV_ASSIGN_TOKEN.match(tokens[idx]):
+            idx += 1
+        if idx >= len(tokens):
+            return None
+        effective_tokens = tokens[idx:]
+        if _is_generic_interpreter_or_shell(effective_tokens[0]):
+            return None
+        return f"bash:{' '.join(effective_tokens[:2])}"
 
     return f"tool:{tool_name}"
 
@@ -228,12 +339,20 @@ def _compute_file_diff_preview(
     old_content = ""
     if raw_path and workspace_root and not str(workspace_root).startswith("bridge://"):
         try:
+            from core.workspace_guard import is_forbidden_workspace_path
+
+            root = Path(workspace_root).resolve()
             target = Path(raw_path)
             if not target.is_absolute():
-                target = (Path(workspace_root) / target).resolve()
+                target = (root / target).resolve()
             else:
                 target = target.resolve()
-            if target.exists() and target.is_file():
+            if (
+                (target == root or target.is_relative_to(root))
+                and not is_forbidden_workspace_path(str(target))
+                and target.exists()
+                and target.is_file()
+            ):
                 old_content = target.read_text(encoding="utf-8", errors="replace")
         except Exception:
             old_content = ""
@@ -294,8 +413,12 @@ def build_tool_approval_item(
 ) -> dict[str, Any]:
     """构造 confirmation_required 中的 tool_approval 项，包含 code_preview、risk_level 与 diff_stat。"""
     is_high_risk = False
-    if tool_name == "workspace__delete_file":
+    if tool_name == "workspace__delete_file" or tool_name in _HIGH_RISK_CONTROL_TOOLS:
         is_high_risk = True
+    elif tool_name in _SUBAGENT_SPAWN_TOOLS:
+        sub_mode = str(args.get("mode") or args.get("agent_type") or "explore").strip().lower()
+        if sub_mode == "code_worker":
+            is_high_risk = True
     elif tool_name in _SHELL_EXEC_TOOLS:
         cmd = _extract_command(tool_name, args)
         if PermissionManager.DESTRUCTIVE_COMMAND_WORD.search(cmd):
@@ -310,7 +433,11 @@ def build_tool_approval_item(
 
     if is_high_risk:
         risk_level = "high"
-    elif tool_name in _SHELL_EXEC_TOOLS or tool_name in _FILE_MUTATION_TOOLS:
+    elif (
+        tool_name in _SHELL_EXEC_TOOLS
+        or tool_name in _FILE_MUTATION_TOOLS
+        or tool_name in _SUBAGENT_SPAWN_TOOLS
+    ):
         risk_level = "medium"
     else:
         risk_level = "low"
@@ -404,11 +531,11 @@ class PermissionManager:
 
     # 闸门 2: 高危破坏性规则识别
     DESTRUCTIVE_COMMAND_WORD = re.compile(
-        r"(?i)(?:^|[;&|()\n])\s*(?:rm|del|rmdir|format|mkfs|drop\s+table|drop\s+database|chmod\s+777)(?=\s|$|[;&|()])"
+        r"(?i)(?:^|[;&|()\n])\s*(?:(?:/[^\s]+/)?(?:rm|del|rmdir|format|mkfs(?:\.[a-z0-9]+)?|chmod\s+777)|drop\s+table|drop\s+database)(?=\s|$|[;&|()])"
     )
 
-    # 闸门 2: 敏感文件与系统路径规则 (env, env.*, git, ssh, aws；忽略大小写以防 macOS/Windows 绕过)
-    SENSITIVE_PATH_PATTERN = re.compile(r"(?i)(^|/)\.(env(\.[^/]+)?|git|ssh|aws)(/|$)")
+    # 闸门 2: 敏感文件与系统路径规则 (env, env.*, git, ssh, aws, kube, gnupg；忽略大小写以防 macOS/Windows 绕过)
+    SENSITIVE_PATH_PATTERN = re.compile(r"(?i)(^|/)\.(env(\.[^/]+)?|git|ssh|aws|kube|gnupg)(/|$)")
 
     # agent__ask_user 防过度提问硬常量
     MAX_ASK_CALLS_PER_TURN = 1
@@ -447,9 +574,74 @@ class PermissionManager:
 
     @classmethod
     def matches_deny_list(cls, cmd: str) -> Optional[str]:
+        """先经 shlex 词法规范化与多段拆解，再匹配硬拒绝黑名单，阻断 /bin/rm -fr /、多余空格、换行等绕过"""
+        raw = (cmd or "").strip()
+        if not raw:
+            return None
+
+        # 1. 原文快速命中（覆盖 fork bomb 等特殊符号模式）
+        collapsed_ws = re.sub(r"\s+", " ", raw)
         for bad in cls.DENY_LIST:
-            if bad in cmd:
+            if bad in raw or bad in collapsed_ws:
                 return bad
+
+        # 2. 检查磁盘设备直写重定向（如 > /dev/sda, >/dev/nvme0n1, > /dev/disk0）
+        if re.search(r">\s*/dev/(?:sd[a-z]\d*|nvme\d+n\d+|hd[a-z]\d*|vd[a-z]\d*|disk\d+)", raw, re.IGNORECASE):
+            return "> /dev/sda"
+
+        # 3. 逐段 shlex 词法规范化（去路径前缀、识别短选项组合 -fr/-rf、跳过前导 ENV=VAL）
+        for seg in _split_shell_segments(raw):
+            tokens = _tokenize_segment(seg)
+            idx = 0
+            while idx < len(tokens) and _ENV_ASSIGN_TOKEN.match(tokens[idx]):
+                idx += 1
+            if idx >= len(tokens):
+                continue
+
+            head = _strip_cmd_path(tokens[idx])
+            rest = tokens[idx + 1 :]
+
+            if head == "sudo" or head == "doas":
+                return "sudo "
+            if head == "shutdown":
+                return "shutdown"
+            if head == "reboot" or head == "poweroff" or head == "halt":
+                return "reboot"
+            if head == "mkfs" or head.startswith("mkfs."):
+                return "mkfs"
+            if head == "dd" and any(t.lower().startswith("if=") for t in rest):
+                return "dd if="
+            if head == "rm":
+                has_recursive = False
+                has_force = False
+                targets: list[str] = []
+                parsing_opts = True
+                for tok in rest:
+                    if parsing_opts and tok == "--":
+                        parsing_opts = False
+                        continue
+                    if parsing_opts and tok.startswith("--"):
+                        low = tok.lower()
+                        if low == "--recursive":
+                            has_recursive = True
+                        elif low == "--force":
+                            has_force = True
+                        elif low == "--no-preserve-root":
+                            has_force = True
+                    elif parsing_opts and tok.startswith("-") and len(tok) > 1:
+                        flags = tok[1:].lower()
+                        if "r" in flags:
+                            has_recursive = True
+                        if "f" in flags:
+                            has_force = True
+                    else:
+                        targets.append(tok.strip("'\""))
+
+                if has_recursive and has_force:
+                    for tgt in targets:
+                        norm_tgt = tgt.rstrip("/") if tgt not in ("/", "/*") else tgt
+                        if tgt in ("/", "/*", "~", "~/", "$HOME", "${HOME}") or norm_tgt == "":
+                            return f"rm -rf {tgt}"
         return None
 
     @classmethod
@@ -472,7 +664,7 @@ class PermissionManager:
                 else:
                     target = target.resolve()
                 root = Path(workspace_root).resolve()
-                if not (str(target) == str(root) or str(target).startswith(str(root) + os.sep)):
+                if not (target == root or target.is_relative_to(root)):
                     return True, f"越权路径强制审批：目标路径 '{cleaned}' 位于工作区根目录之外"
             except Exception:
                 return True, f"越权路径强制审批：目标路径 '{cleaned}' 解析异常"
@@ -505,6 +697,39 @@ class PermissionManager:
                     PermissionDecision.DENY,
                     f"安全策略物理拦截：命中系统危险命令黑名单 '{hit}'",
                 )
+
+        # 闸门 1b: 交互终端输入流注入与后台进程强杀（纳入高危拦截）
+        if tool_name == "workspace__write_stdin":
+            input_chars = str(args.get("input_chars") or args.get("input") or "")
+            hit = self.matches_deny_list(input_chars)
+            if hit:
+                return (
+                    PermissionDecision.DENY,
+                    f"安全策略物理拦截：向 PTY 写入的指令命中危险命令黑名单 '{hit}'",
+                )
+            return (
+                PermissionDecision.ASK,
+                "高危操作审批：智能体申请向交互式 PTY 终端写入按键/命令输入流",
+            )
+
+        if tool_name == "workspace__stop_process":
+            pid = args.get("pid")
+            return (
+                PermissionDecision.ASK,
+                f"高危操作审批：智能体申请终止后台进程 (PID: {pid})",
+            )
+
+        # 闸门 1c: 可写/命令型子代理派发纳入 HITL 管控
+        if tool_name in _SUBAGENT_SPAWN_TOOLS:
+            sub_mode = str(
+                args.get("mode") or args.get("agent_type") or "explore"
+            ).strip().lower()
+            if sub_mode in ("code_worker", "verify"):
+                if mode in (PermissionMode.DEFAULT, PermissionMode.REVIEW_ALL):
+                    return (
+                        PermissionDecision.ASK,
+                        f"子代理权限审批：智能体申请派发 {sub_mode} 型子代理执行写入或命令操作",
+                    )
 
         # 闸门 2a: 文件删除（任何模式强制审批）
         if tool_name == "workspace__delete_file":
@@ -631,6 +856,11 @@ class PermissionManager:
         if scope == "session":
             if expected_sig and client_sig and client_sig == expected_sig:
                 grant_set = self._session_grants.setdefault(sid, set())
+                while len(self._session_grants) > 512:
+                    oldest_sid = next(iter(self._session_grants))
+                    if oldest_sid == sid:
+                        break
+                    self._session_grants.pop(oldest_sid, None)
                 if expected_sig not in grant_set:
                     grant_set.add(expected_sig)
                     return "session", True
@@ -661,8 +891,12 @@ class PermissionManager:
                             sig=expected_sig,
                             session_id=sid,
                         )
-                        cache_key = (str(user_id), ws_key)
                         self._load_workspace_rules(str(user_id), ws_key).add(expected_sig)
+                        while len(self._ws_rules_cache) > 256:
+                            oldest_key = next(iter(self._ws_rules_cache))
+                            if oldest_key == (str(user_id), ws_key):
+                                break
+                            self._ws_rules_cache.pop(oldest_key, None)
                         return "workspace_rule", True
                     except Exception as exc:
                         logger.warning("写入工作区权限规则失败，降级为 once: %s", exc)
@@ -743,86 +977,91 @@ class PermissionManager:
         key = self._make_key(sid, rid)
         fut = self._pending.pop(key, None)
         expected_sig = self._expected_scopes.pop(key, None)
-        self._envelopes.pop(key, None)
+        env = self._envelopes.pop(key, None) or {}
         ctx = self._request_context.pop(key, {})
-        if not fut or fut.done():
+        if not fut or (fut.done() and not fut.cancelled()):
             return False
 
         normalized = dict(payload or {})
         grants_updated = False
 
-        if normalized.get("kind") == "batch_approval" and isinstance(
-            normalized.get("item_decisions"), dict
-        ):
-            # P2-4 批量审批：逐条校验 scope_signature 与 risk_level
-            expected_items: dict[str, tuple[Optional[str], Optional[str]]] = (
-                ctx.get("expected_item_scopes") or {}
-            )
-            cleaned_items: dict[str, dict[str, Any]] = {}
-            for item_id, raw_dec in normalized["item_decisions"].items():
-                if not isinstance(raw_dec, dict):
-                    continue
-                item_dec = dict(raw_dec)
-                if item_dec.get("decision") == "approved" and item_dec.get("permission_scope") in (
-                    "session",
-                    "workspace_rule",
-                ):
-                    exp_sig, exp_risk = expected_items.get(str(item_id), (None, None))
-                    effective_scope, changed = self._apply_scope_grant(
-                        sid=sid,
-                        scope=item_dec.get("permission_scope"),
-                        client_sig=item_dec.get("scope_signature"),
-                        expected_sig=exp_sig,
-                        risk_level=exp_risk,
-                        user_id=ctx.get("user_id"),
-                        workspace_root=ctx.get("workspace_root"),
-                    )
-                    item_dec["permission_scope"] = effective_scope
-                    if effective_scope == "once":
-                        item_dec.pop("scope_signature", None)
-                    if changed:
-                        grants_updated = True
-                cleaned_items[str(item_id)] = item_dec
-            normalized["item_decisions"] = cleaned_items
-        elif (
-            normalized.get("decision") == "approved"
-            and normalized.get("permission_scope") in ("session", "workspace_rule")
-        ):
-            requested_scope = normalized.get("permission_scope")
-            effective_scope, changed = self._apply_scope_grant(
-                sid=sid,
-                scope=requested_scope,
-                client_sig=normalized.get("scope_signature"),
-                expected_sig=expected_sig,
-                risk_level=ctx.get("risk_level"),
-                user_id=ctx.get("user_id"),
-                workspace_root=ctx.get("workspace_root"),
-            )
-            if effective_scope != requested_scope:
-                logger.warning(
-                    "会话 [%s] 请求 [%s] 白名单授权校验未通过 (scope=%s client=%s expected=%s risk=%s)，降级为 once",
-                    session_id,
-                    request_id,
-                    requested_scope,
-                    normalized.get("scope_signature"),
-                    expected_sig,
-                    ctx.get("risk_level"),
+        if not fut.cancelled():
+            if normalized.get("kind") == "batch_approval" and isinstance(
+                normalized.get("item_decisions"), dict
+            ):
+                # P2-4 批量审批：逐条校验 scope_signature 与 risk_level
+                expected_items: dict[str, tuple[Optional[str], Optional[str]]] = (
+                    ctx.get("expected_item_scopes") or {}
                 )
-                normalized["permission_scope"] = "once"
-                normalized.pop("scope_signature", None)
-            if changed:
-                grants_updated = True
+                cleaned_items: dict[str, dict[str, Any]] = {}
+                for item_id, raw_dec in normalized["item_decisions"].items():
+                    if not isinstance(raw_dec, dict):
+                        continue
+                    item_dec = dict(raw_dec)
+                    if item_dec.get("decision") == "approved" and item_dec.get("permission_scope") in (
+                        "session",
+                        "workspace_rule",
+                    ):
+                        exp_sig, exp_risk = expected_items.get(str(item_id), (None, None))
+                        effective_scope, changed = self._apply_scope_grant(
+                            sid=sid,
+                            scope=item_dec.get("permission_scope"),
+                            client_sig=item_dec.get("scope_signature"),
+                            expected_sig=exp_sig,
+                            risk_level=exp_risk,
+                            user_id=ctx.get("user_id"),
+                            workspace_root=ctx.get("workspace_root"),
+                        )
+                        item_dec["permission_scope"] = effective_scope
+                        if effective_scope == "once":
+                            item_dec.pop("scope_signature", None)
+                        if changed:
+                            grants_updated = True
+                    cleaned_items[str(item_id)] = item_dec
+                normalized["item_decisions"] = cleaned_items
+            elif (
+                normalized.get("decision") == "approved"
+                and normalized.get("permission_scope") in ("session", "workspace_rule")
+            ):
+                requested_scope = normalized.get("permission_scope")
+                effective_scope, changed = self._apply_scope_grant(
+                    sid=sid,
+                    scope=requested_scope,
+                    client_sig=normalized.get("scope_signature"),
+                    expected_sig=expected_sig,
+                    risk_level=ctx.get("risk_level"),
+                    user_id=ctx.get("user_id"),
+                    workspace_root=ctx.get("workspace_root"),
+                )
+                if effective_scope != requested_scope:
+                    logger.warning(
+                        "会话 [%s] 请求 [%s] 白名单授权校验未通过 (scope=%s client=%s expected=%s risk=%s)，降级为 once",
+                        session_id,
+                        request_id,
+                        requested_scope,
+                        normalized.get("scope_signature"),
+                        expected_sig,
+                        ctx.get("risk_level"),
+                    )
+                    normalized["permission_scope"] = "once"
+                    normalized.pop("scope_signature", None)
+                if changed:
+                    grants_updated = True
 
-        fut.set_result(normalized)
+            fut.set_result(normalized)
+
         from services.session_event_bus import session_event_bus
 
+        resolved_payload: dict[str, Any] = {
+            "request_id": rid,
+            "decision": str(normalized.get("decision") or "dismissed"),
+        }
+        if env.get("agent_id"):
+            resolved_payload["agent_id"] = str(env["agent_id"])
         session_event_bus.publish(
             sid,
             "confirmation_resolved",
-            {
-                "request_id": rid,
-                "decision": str(normalized.get("decision") or "dismissed"),
-            },
+            resolved_payload,
         )
         if grants_updated:
             session_event_bus.publish(
@@ -854,6 +1093,7 @@ class PermissionManager:
             fut = self._pending.pop(k, None)
             self._expected_scopes.pop(k, None)
             self._envelopes.pop(k, None)
+            self._request_context.pop(k, None)
             if fut and not fut.done():
                 rid = k[len(prefix) :]
                 fut.set_result(
@@ -877,7 +1117,36 @@ class PermissionManager:
             )
         return resolved_ids
 
-    def cancel_session_approvals(self, session_id: str) -> None:
+    def cancel_agent_approvals(self, session_id: str, agent_id: str) -> list[str]:
+        """清理指定子代理挂起的确认请求（用于单点终止 close_agent，不影响其他兄弟子代理）。"""
+        sid = str(session_id)
+        aid = str(agent_id)
+        prefix = f"{sid}:"
+        cancelled_ids: list[str] = []
+        from services.session_event_bus import session_event_bus
+
+        for k in [k for k in list(self._pending.keys()) if k.startswith(prefix)]:
+            env = self._envelopes.get(k) or {}
+            if str(env.get("agent_id") or "") != aid:
+                continue
+            fut = self._pending.pop(k, None)
+            self._expected_scopes.pop(k, None)
+            self._envelopes.pop(k, None)
+            self._request_context.pop(k, None)
+            if fut and not fut.done():
+                rid = k[len(prefix) :]
+                fut.set_result({"decision": "dismissed"})
+                cancelled_ids.append(rid)
+                session_event_bus.publish(
+                    sid,
+                    "confirmation_resolved",
+                    {"request_id": rid, "decision": "dismissed", "agent_id": aid},
+                )
+        return cancelled_ids
+
+    def cancel_session_approvals(
+        self, session_id: str, *, include_subagents: bool = True
+    ) -> None:
         """清理指定会话中遗留的挂起 Future（保留 _session_grants 供同会话下一轮复用）。"""
         sid = str(session_id)
         prefix = f"{sid}:"
@@ -885,9 +1154,13 @@ class PermissionManager:
         from services.session_event_bus import session_event_bus
 
         for k in keys_to_clear:
+            env = self._envelopes.get(k) or {}
+            if not include_subagents and env.get("agent_id"):
+                continue
             fut = self._pending.pop(k, None)
             self._expected_scopes.pop(k, None)
             self._envelopes.pop(k, None)
+            self._request_context.pop(k, None)
             if fut and not fut.done():
                 fut.cancel()
                 rid = k[len(prefix) :]
@@ -896,6 +1169,12 @@ class PermissionManager:
                     "confirmation_resolved",
                     {"request_id": rid, "decision": "dismissed"},
                 )
+        # 顺手清理可能游离的孤立 _request_context / _expected_scopes
+        for k in [k for k in list(self._request_context.keys()) if k.startswith(prefix)]:
+            if k not in self._pending:
+                self._request_context.pop(k, None)
+                self._expected_scopes.pop(k, None)
+                self._envelopes.pop(k, None)
 
     def cleanup_session(self, session_id: str) -> None:
         """会话被物理删除时彻底清理其挂起项、白名单与提问冷却态。"""
@@ -927,6 +1206,7 @@ class PermissionManager:
             fut = self._pending.pop(key_direct, None)
             self._expected_scopes.pop(key_direct, None)
             self._envelopes.pop(key_direct, None)
+            self._request_context.pop(key_direct, None)
             if fut and not fut.done():
                 fut.set_result(bool(approved))
                 from services.session_event_bus import session_event_bus

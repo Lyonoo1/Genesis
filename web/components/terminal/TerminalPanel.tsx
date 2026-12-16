@@ -12,6 +12,7 @@ import {
   ChevronDown,
 } from "lucide-react";
 import type { Terminal } from "@xterm/xterm";
+import { useShallow } from "zustand/react/shallow";
 import { useUIStore } from "@/stores/useUIStore";
 import { XtermCanvas } from "./XtermCanvas";
 import { restartTerminalSession, deleteTerminalSession } from "@/lib/api/terminal";
@@ -27,7 +28,14 @@ export function TerminalPanel() {
     closeTerminal,
     terminalHeight,
     setTerminalHeight,
-  } = useUIStore();
+  } = useUIStore(
+    useShallow((s) => ({
+      isTerminalOpen: s.isTerminalOpen,
+      closeTerminal: s.closeTerminal,
+      terminalHeight: s.terminalHeight,
+      setTerminalHeight: s.setTerminalHeight,
+    }))
+  );
 
   const tabCounterRef = useRef(1);
   const [tabs, setTabs] = useState<TabItem[]>([

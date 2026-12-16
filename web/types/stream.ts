@@ -9,6 +9,7 @@ export const StreamChannel = {
   WORKBENCH_PTY: "workbench_pty",
   PLAN_STATE: "plan_state",
   CONTEXT_TELEMETRY: "context_telemetry",
+  SUBAGENT: "subagent",
 } as const;
 
 export type StreamChannel = (typeof StreamChannel)[keyof typeof StreamChannel];
@@ -113,6 +114,7 @@ export interface ChatPreemptedPayload {
 
 /** Channel: workbench_diff */
 export interface WorkbenchDiffPayload {
+  agent_id?: string;
   path: string;
   name?: string;
   unified_diff: string;
@@ -169,6 +171,48 @@ export interface ContextTelemetryPayload {
   prefix_cache_stable: boolean;
 }
 
+/** Channel: subagent */
+export interface LockWaitingEntryPayload {
+  agent_id: string;
+  write_scope: string[];
+  waiting_on_agent_id: string;
+  conflict_scope: string;
+  since?: number;
+}
+
+export interface WorkspaceLockSnapshotPayload {
+  write_locks: Record<string, string[]>;
+  read_locks: Record<string, string[]>;
+  waiting_queue: LockWaitingEntryPayload[];
+}
+
+export interface SubagentChannelPayload {
+  agent_id: string;
+  agent_type?: "explore" | "verify" | "code_worker";
+  mode?: "explore" | "verify" | "code_worker";
+  display_name?: string;
+  task_prompt?: string;
+  write_scope?: string[];
+  held_scopes?: string[];
+  waiting_on_agent_id?: string | null;
+  waiting_scope?: string | null;
+  status?: string;
+  step?: number;
+  max_steps?: number;
+  tokens_used?: number;
+  duration_ms?: number;
+  modified_files?: string[];
+  full_summary?: string;
+  summary_preview?: string;
+  thinking?: string;
+  thinking_delta?: string;
+  error_message?: string;
+  error_code?: string;
+  lock_event?: "waiting" | "acquired" | "released" | "timeout";
+  lock_snapshot?: WorkspaceLockSnapshotPayload;
+  [key: string]: unknown;
+}
+
 export type ChannelPayloadMap = {
   [StreamChannel.CHAT]:
     | ChatDeltaPayload
@@ -181,6 +225,7 @@ export type ChannelPayloadMap = {
   [StreamChannel.WORKBENCH_PTY]: WorkbenchPtyPayload;
   [StreamChannel.PLAN_STATE]: StateTransitionPayload | PlanProposedPayload;
   [StreamChannel.CONTEXT_TELEMETRY]: ContextTelemetryPayload;
+  [StreamChannel.SUBAGENT]: SubagentChannelPayload;
 };
 
 /**

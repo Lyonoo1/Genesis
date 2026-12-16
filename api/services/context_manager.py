@@ -126,6 +126,7 @@ class ContextManager:
         system_prompt: Optional[str] = None,
         model: Optional[str] = None,
         has_tools: bool = False,
+        tools: Optional[list[dict[str, Any]]] = None,
         context_window: int = 1048576,
         workspace_root: Optional[str] = None,
         mode: Union[AgentRunMode, str] = AgentRunMode.ACT,
@@ -133,6 +134,7 @@ class ContextManager:
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
         provider: Optional[str] = None,
+        attached_contexts: Optional[list[Any]] = None,
     ) -> list[dict[str, Any]]:
         """委托给 ContextCompiler.compile 执行三段式上下文编译"""
         return await self.compiler.compile(
@@ -144,6 +146,7 @@ class ContextManager:
             system_prompt=system_prompt,
             model=model,
             has_tools=has_tools,
+            tools=tools,
             context_window=context_window,
             workspace_root=workspace_root,
             mode=mode,
@@ -151,6 +154,64 @@ class ContextManager:
             api_key=api_key,
             base_url=base_url,
             provider=provider,
+            attached_contexts=attached_contexts,
+        )
+
+    async def build_context_with_telemetry(
+        self,
+        user_id: str,
+        session_id: Union[UUID, str, Any],
+        new_prompt: str,
+        parent_id: Optional[Any] = None,
+        system_prompt: Optional[str] = None,
+        model: Optional[str] = None,
+        has_tools: bool = False,
+        tools: Optional[list[dict[str, Any]]] = None,
+        context_window: int = 1048576,
+        workspace_root: Optional[str] = None,
+        mode: Union[AgentRunMode, str] = AgentRunMode.ACT,
+        emitter: Optional[EnvelopeEmitter] = None,
+        api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
+        provider: Optional[str] = None,
+        attached_contexts: Optional[list[Any]] = None,
+    ) -> tuple[list[dict[str, Any]], Any, Optional[str]]:
+        """并发安全编译接口：显式返回 (messages, telemetry, telemetry_sse)"""
+        return await self.compiler.compile_with_telemetry(
+            user_id=user_id,
+            session_id=session_id,
+            new_prompt=new_prompt,
+            message_repo=self.message_repo,
+            parent_id=parent_id,
+            system_prompt=system_prompt,
+            model=model,
+            has_tools=has_tools,
+            tools=tools,
+            context_window=context_window,
+            workspace_root=workspace_root,
+            mode=mode,
+            emitter=emitter,
+            api_key=api_key,
+            base_url=base_url,
+            provider=provider,
+            attached_contexts=attached_contexts,
+        )
+
+    def enforce_step_token_budget(
+        self,
+        messages: list[dict[str, Any]],
+        tools: Optional[list[dict[str, Any]]] = None,
+        model: Optional[str] = None,
+        context_window: int = 1048576,
+        reserve_ratio: float = 0.80,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """ReAct 循环步级动态 Token 预算守卫"""
+        return self.compiler.enforce_step_token_budget(
+            messages=messages,
+            tools=tools,
+            model=model,
+            context_window=context_window,
+            reserve_ratio=reserve_ratio,
         )
 
 

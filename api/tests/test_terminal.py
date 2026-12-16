@@ -70,13 +70,22 @@ async def test_terminal_session_eof_reader_cleanup():
         session.terminate()
 
 
+def _make_terminal_token(user_id: str = "00000000-0000-0000-0000-000000000001") -> str:
+    from routers.auth import _create_jwt
+
+    return _create_jwt(user_id, "terminal-test@genesis.local", "terminal_user")
+
+
 def test_terminal_rest_apis():
     """测试终端 REST CRUD 管理接口"""
     client = TestClient(app)
+    token = _make_terminal_token()
+    headers = {"Authorization": f"Bearer {token}"}
 
     # 1. 创建终端会话
     create_res = client.post(
         "/api/terminal/sessions",
+        headers=headers,
         json={"title": "Dev Server Terminal", "rows": 30, "cols": 100},
     )
     assert create_res.status_code == 201
@@ -87,34 +96,36 @@ def test_terminal_rest_apis():
     assert created_data["is_alive"] is True
 
     # 2. 列出终端列表
-    list_res = client.get("/api/terminal/sessions")
+    list_res = client.get("/api/terminal/sessions", headers=headers)
     assert list_res.status_code == 200
     sessions = list_res.json()
     assert any(s["id"] == sid for s in sessions)
 
     # 3. 重启终端
-    restart_res = client.post(f"/api/terminal/sessions/{sid}/restart")
+    restart_res = client.post(f"/api/terminal/sessions/{sid}/restart", headers=headers)
     assert restart_res.status_code == 200
     restarted_data = restart_res.json()
     assert restarted_data["id"] == sid
     assert restarted_data["is_alive"] is True
 
     # 4. 删除终端
-    del_res = client.delete(f"/api/terminal/sessions/{sid}")
+    del_res = client.delete(f"/api/terminal/sessions/{sid}", headers=headers)
     assert del_res.status_code == 200
 
     # 5. 再次列出，已不存在
-    list_res_after = client.get("/api/terminal/sessions")
+    list_res_after = client.get("/api/terminal/sessions", headers=headers)
     assert not any(s["id"] == sid for s in list_res_after.json())
 
 
 def test_terminal_websocket_bidirectional_and_persistence():
     """测试终端 WebSocket 双向数据流交互、历史回放持久化与重连"""
     client = TestClient(app)
+    token = _make_terminal_token()
     ws_sid = "test-ws-stream"
 
-    # 1. 建立首次 WebSocket 连接
+    # 1. 建立首次 WebSocket 连接（首帧 auth 认证）
     with client.websocket_connect(f"/api/terminal/ws/{ws_sid}?rows=24&cols=80") as ws:
+        ws.send_text(json.dumps({"type": "auth", "token": token}))
         # 发送 ping 探针
         ws.send_text(json.dumps({"type": "ping"}))
         pong_received = False
@@ -147,8 +158,11 @@ def test_terminal_websocket_bidirectional_and_persistence():
     assert session is not None
     assert session.is_alive() is True
 
-    # 3. 再次重新连接同一个 session_id，验证历史回放立即触发
-    with client.websocket_connect(f"/api/terminal/ws/{ws_sid}") as ws_reconnected:
+    # 3. 再次重新连接同一个 session_id（子协议鉴权），验证历史回放立即触发
+    with client.websocket_connect(
+        f"/api/terminal/ws/{ws_sid}",
+        subprotocols=[f"genesis-auth.{token}"],
+    ) as ws_reconnected:
         first_msg = json.loads(ws_reconnected.receive_text())
         assert first_msg.get("type") == "output"
         assert "TEST_WS_STREAMING" in first_msg.get("data", "")
@@ -182,9 +196,13 @@ async def test_terminal_process_group_kill_orphans():
 def test_terminal_websocket_hot_restart():
     """验证热重启核心能力：已建立的 WebSocket 在热重启后连接不断开，且能无缝交互新 Shell"""
     client = TestClient(app)
+    token = _make_terminal_token()
     ws_sid = "test-hot-restart"
 
-    with client.websocket_connect(f"/api/terminal/ws/{ws_sid}") as ws:
+    with client.websocket_connect(
+        f"/api/terminal/ws/{ws_sid}",
+        headers={"Authorization": f"Bearer {token}"},
+    ) as ws:
         # 1. 重启前执行命令
         ws.send_text(json.dumps({"type": "input", "data": "echo BEFORE_HOT_RESTART\n"}))
         found_before = False
@@ -198,7 +216,7 @@ def test_terminal_websocket_hot_restart():
 
         # 2. 热重启会话 (通过 TerminalManager 驱动热重启，避免 Starlette 同线程 TestClient 嵌套死锁)
         manager = TerminalManager.get_instance()
-        session = manager.restart_session(ws_sid)
+        session = manager.restart_session(ws_sid, owner_user_id="00000000-0000-0000-0000-000000000001")
         assert session.is_alive() is True
 
         # 3. 验证原 WebSocket 依然存活，并收到了重启提示

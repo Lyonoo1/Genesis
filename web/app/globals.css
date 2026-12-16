@@ -1,43 +1,165 @@
 /* ==============================================================================
-   Claude Typography System - 本地离线开源字体平替系统
-   - Plus Jakarta Sans: Claude UI 几何无衬线平替
-   - Newsreader: Claude 衬线长文平替
-   - JetBrains Mono: 代码等宽平替
+   Genesis Precision Graphite Design System
+   - Dual-theme CSS custom properties (Dark default + Minimal Light)
+   - Geist Sans / Plus Jakarta Sans + Geist Mono / JetBrains Mono
+   - Standards-first scrollbar styling with @supports WebKit fallback
    ============================================================================== */
 @import "@fontsource/plus-jakarta-sans/400.css";
 @import "@fontsource/plus-jakarta-sans/500.css";
 @import "@fontsource/plus-jakarta-sans/600.css";
 @import "@fontsource/plus-jakarta-sans/700.css";
 
-@import "@fontsource/newsreader/400.css";
-@import "@fontsource/newsreader/500.css";
-@import "@fontsource/newsreader/600.css";
-@import "@fontsource/newsreader/700.css";
-@import "@fontsource/newsreader/400-italic.css";
-
 @import "@fontsource/jetbrains-mono/400.css";
 @import "@fontsource/jetbrains-mono/500.css";
 @import "@fontsource/jetbrains-mono/600.css";
-@import "../components/agent-confirmation/confirm-tokens.css";
 
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 :root {
-  --background: #181818;
-  --foreground: #ECECEE;
-  --hairline: #303033;
-  --hairline-hover: #404044;
+  color-scheme: light dark;
 
-  /* Density Tokens */
+  /* Precision Graphite — Dark Mode (默认) */
+  --bg-canvas: #0D0D0F;
+  --bg-canvas-rgb: 13 13 15;
+  --bg-panel: #121215;
+  --bg-panel-rgb: 18 18 21;
+  --bg-surface: #17171B;
+  --bg-surface-rgb: 23 23 27;
+  --bg-elevated: #1E1E24;
+  --bg-elevated-rgb: 30 30 36;
+  --bg-hover: rgba(255, 255, 255, 0.045);
+  --bg-active: rgba(255, 255, 255, 0.08);
+  --border-hairline: rgba(255, 255, 255, 0.065);
+  --border-hairline-rgb: 255 255 255;
+  --border-hairline-alpha: 0.065;
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --border-strong-rgb: 255 255 255;
+  --border-strong-alpha: 0.13;
+  --fg-primary: #ECECEF;
+  --fg-primary-rgb: 236 236 239;
+  --fg-secondary: #9898A0;
+  --fg-secondary-rgb: 152 152 160;
+  --fg-muted: #63636B;
+  --fg-muted-rgb: 99 99 107;
+  --accent: #5E6AD2;
+  --accent-rgb: 94 106 210;
+  --accent-fg: #FFFFFF;
+  --status-success: #2EB67D;
+  --status-success-rgb: 46 182 125;
+  --status-warning: #E2A03F;
+  --status-warning-rgb: 226 160 63;
+  --status-danger: #E5484D;
+  --status-danger-rgb: 229 72 77;
+
+  /* Selection & Scrollbar Tokens (WCAG 1.4.11 >= 3:1 contrast) */
+  --selection-bg: rgba(94, 106, 210, 0.28);
+  --selection-fg: #ECECEF;
+  --scrollbar-thumb: rgba(255, 255, 255, 0.36);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.5);
+  --scrollbar-thumb-active: rgba(255, 255, 255, 0.64);
+
+  /* Legacy Aliases mapped to Precision Graphite */
+  --background: var(--bg-canvas);
+  --foreground: var(--fg-primary);
+  --hairline: var(--border-hairline);
+  --hairline-hover: var(--border-strong);
+
+  /* Density Tokens (4px Grid) */
   --message-gap: 24px;
-  --message-padding: 20px;
+  --message-padding: 16px;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]),
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: #0D0D0F;
+  --bg-canvas-rgb: 13 13 15;
+  --bg-panel: #121215;
+  --bg-panel-rgb: 18 18 21;
+  --bg-surface: #17171B;
+  --bg-surface-rgb: 23 23 27;
+  --bg-elevated: #1E1E24;
+  --bg-elevated-rgb: 30 30 36;
+  --bg-hover: rgba(255, 255, 255, 0.045);
+  --bg-active: rgba(255, 255, 255, 0.08);
+  --border-hairline: rgba(255, 255, 255, 0.065);
+  --border-hairline-rgb: 255 255 255;
+  --border-hairline-alpha: 0.065;
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --border-strong-rgb: 255 255 255;
+  --border-strong-alpha: 0.13;
+  --fg-primary: #ECECEF;
+  --fg-primary-rgb: 236 236 239;
+  --fg-secondary: #9898A0;
+  --fg-secondary-rgb: 152 152 160;
+  --fg-muted: #63636B;
+  --fg-muted-rgb: 99 99 107;
+  --accent: #5E6AD2;
+  --accent-rgb: 94 106 210;
+  --accent-fg: #FFFFFF;
+  --status-success: #2EB67D;
+  --status-success-rgb: 46 182 125;
+  --status-warning: #E2A03F;
+  --status-warning-rgb: 226 160 63;
+  --status-danger: #E5484D;
+  --status-danger-rgb: 229 72 77;
+  --selection-bg: rgba(94, 106, 210, 0.28);
+  --selection-fg: #ECECEF;
+  --scrollbar-thumb: rgba(255, 255, 255, 0.36);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.5);
+  --scrollbar-thumb-active: rgba(255, 255, 255, 0.64);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]),
+html[data-theme="light"] {
+  color-scheme: light;
+  --bg-canvas: #FAFAFA;
+  --bg-canvas-rgb: 250 250 250;
+  --bg-panel: #F3F3F5;
+  --bg-panel-rgb: 243 243 245;
+  --bg-surface: #FFFFFF;
+  --bg-surface-rgb: 255 255 255;
+  --bg-elevated: #FFFFFF;
+  --bg-elevated-rgb: 255 255 255;
+  --bg-hover: rgba(0, 0, 0, 0.04);
+  --bg-active: rgba(0, 0, 0, 0.07);
+  --border-hairline: rgba(0, 0, 0, 0.075);
+  --border-hairline-rgb: 0 0 0;
+  --border-hairline-alpha: 0.075;
+  --border-strong: rgba(0, 0, 0, 0.14);
+  --border-strong-rgb: 0 0 0;
+  --border-strong-alpha: 0.14;
+  --fg-primary: #161618;
+  --fg-primary-rgb: 22 22 24;
+  --fg-secondary: #5A5A63;
+  --fg-secondary-rgb: 90 90 99;
+  --fg-muted: #8C8C96;
+  --fg-muted-rgb: 140 140 150;
+  --accent: #4F5BCE;
+  --accent-rgb: 79 91 206;
+  --accent-fg: #FFFFFF;
+  --status-success: #1E8E5A;
+  --status-success-rgb: 30 142 90;
+  --status-warning: #C47F17;
+  --status-warning-rgb: 196 127 23;
+  --status-danger: #CF2F34;
+  --status-danger-rgb: 207 47 52;
+  --selection-bg: rgba(79, 91, 206, 0.18);
+  --selection-fg: #161618;
+  --scrollbar-thumb: rgba(0, 0, 0, 0.44);
+  --scrollbar-thumb-hover: rgba(0, 0, 0, 0.56);
+  --scrollbar-thumb-active: rgba(0, 0, 0, 0.68);
 }
 
 [data-density="compact"] {
   --message-gap: 12px;
   --message-padding: 12px;
+}
+
+html {
+  accent-color: var(--accent);
 }
 
 html,
@@ -46,67 +168,109 @@ body {
   min-height: 100%;
   margin: 0;
   padding: 0;
-  background-color: #181818;
-  color: #ECECEE;
-  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+  background-color: var(--bg-canvas);
+  color: var(--fg-primary);
+  font-family: var(--font-geist-sans), "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* 全局任意元素、代码块及表单输入框文本选中高亮：优雅低调的深色半透明灰白背景，彻底消除刺眼蓝底 */
 ::selection,
 *::selection {
-  background-color: rgba(255, 255, 255, 0.18);
-  color: #ffffff;
+  background-color: var(--selection-bg);
+  color: var(--selection-fg);
 }
 
 ::-moz-selection,
 *::-moz-selection {
-  background-color: rgba(255, 255, 255, 0.18);
-  color: #ffffff;
+  background-color: var(--selection-bg);
+  color: var(--selection-fg);
 }
 
-input::selection,
-textarea::selection,
-[contenteditable="true"]::selection,
-[contenteditable]::selection {
-  background-color: rgba(255, 255, 255, 0.18);
-  color: #ffffff;
+/* ==============================================================================
+   Standard Scrollbar Styling (Modern Web Guidance compliant)
+   - Never animate or transition scrollbar-color (prevents WebKit flicker bug)
+   - Isolate legacy ::-webkit-scrollbar fallback inside @supports not (scrollbar-color: auto)
+   ============================================================================== */
+.scrollbar-thin {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
-input::-moz-selection,
-textarea::-moz-selection,
-[contenteditable="true"]::-moz-selection,
-[contenteditable]::-moz-selection {
-  background-color: rgba(255, 255, 255, 0.18);
-  color: #ffffff;
+.scrollbar-hover {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
 }
 
-/* 极细滚动条 */
-::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+.scrollbar-hover:hover,
+aside:hover .scrollbar-hover,
+[data-sidebar]:hover .scrollbar-hover,
+#main-chat-container:hover .scrollbar-hover,
+[data-chat-area]:hover .scrollbar-hover {
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
-::-webkit-scrollbar-track {
-  background: transparent;
-}
+@supports not (scrollbar-color: auto) {
+  .scrollbar-thin,
+  .scrollbar-hover {
+    scrollbar-width: auto;
+  }
 
-::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.1);
-  border-radius: 9999px;
-}
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
 
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.2);
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 9999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--scrollbar-thumb-hover);
+  }
+
+  .scrollbar-hover::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  .scrollbar-hover::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .scrollbar-hover::-webkit-scrollbar-thumb {
+    background-color: transparent;
+    border-radius: 9999px;
+  }
+
+  .scrollbar-hover:hover::-webkit-scrollbar-thumb,
+  aside:hover .scrollbar-hover::-webkit-scrollbar-thumb,
+  [data-sidebar]:hover .scrollbar-hover::-webkit-scrollbar-thumb,
+  #main-chat-container:hover .scrollbar-hover::-webkit-scrollbar-thumb,
+  [data-chat-area]:hover .scrollbar-hover::-webkit-scrollbar-thumb {
+    background-color: var(--scrollbar-thumb);
+  }
+
+  .scrollbar-hover::-webkit-scrollbar-thumb:hover {
+    background-color: var(--scrollbar-thumb-hover);
+  }
+
+  .scrollbar-hover::-webkit-scrollbar-thumb:active {
+    background-color: var(--scrollbar-thumb-active);
+  }
 }
 
 @layer utilities {
-  .border-hairline {
-    border: 1px solid var(--hairline);
-  }
   .border-hairline-hover:hover {
-    border-color: var(--hairline-hover);
+    border-color: var(--border-strong);
+  }
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
   }
   .scrollbar-none::-webkit-scrollbar {
     display: none;
@@ -125,66 +289,4 @@ textarea::-moz-selection,
     -webkit-app-region: no-drag;
     app-region: no-drag;
   }
-}
-
-/* ==============================================================================
-   按需悬停平滑滚动条 (左侧栏与对话框专属)
-   - 平时默认完全透明隐藏 (scrollbar-thumb 为 transparent)
-   - 只有光标进入该宿主区域 (或直接悬停容器) 时才平滑浮现
-   - 光标离开该区域时自动渐隐
-   ============================================================================== */
-.scrollbar-hover {
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
-}
-
-.scrollbar-hover::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
-}
-
-.scrollbar-hover::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.scrollbar-hover::-webkit-scrollbar-thumb {
-  background-color: transparent;
-  border-radius: 9999px;
-  transition: background-color 0.15s ease-in-out;
-}
-
-/* 1. 悬停在滚动容器自身时显现 */
-.scrollbar-hover:hover {
-  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
-}
-.scrollbar-hover:hover::-webkit-scrollbar-thumb {
-  background-color: rgba(255, 255, 255, 0.2);
-}
-
-/* 2. 光标进入左侧栏区域 (aside / [data-sidebar]) 时显现 */
-aside:hover .scrollbar-hover,
-[data-sidebar]:hover .scrollbar-hover {
-  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
-}
-aside:hover .scrollbar-hover::-webkit-scrollbar-thumb,
-[data-sidebar]:hover .scrollbar-hover::-webkit-scrollbar-thumb {
-  background-color: rgba(255, 255, 255, 0.2);
-}
-
-/* 3. 光标进入对话框区域 (#main-chat-container / [data-chat-area]) 时显现 */
-#main-chat-container:hover .scrollbar-hover,
-[data-chat-area]:hover .scrollbar-hover {
-  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
-}
-#main-chat-container:hover .scrollbar-hover::-webkit-scrollbar-thumb,
-[data-chat-area]:hover .scrollbar-hover::-webkit-scrollbar-thumb {
-  background-color: rgba(255, 255, 255, 0.2);
-}
-
-/* 4. 光标直接悬停在滚动条滑块上或抓取拖拽时的高亮交互 */
-.scrollbar-hover::-webkit-scrollbar-thumb:hover {
-  background-color: rgba(255, 255, 255, 0.38) !important;
-}
-.scrollbar-hover::-webkit-scrollbar-thumb:active {
-  background-color: rgba(255, 255, 255, 0.55) !important;
 }

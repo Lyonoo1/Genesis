@@ -2,15 +2,33 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
-import { Folder, MessageSquare, PanelRight, PanelLeft, PanelLeftOpen, Search } from "lucide-react";
+import {
+  Bot,
+  Folder,
+  GitCompareArrows,
+  MessageSquare,
+  PanelLeft,
+  PanelLeftOpen,
+  PanelRight,
+  Search,
+  Terminal,
+} from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useSessionStore } from "@/stores/useSessionStore";
 import { useChatStore } from "@/stores/useChatStore";
 import { useUIStore } from "@/stores/useUIStore";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
+import { useProcessStore } from "@/stores/useProcessStore";
 import { Sidebar } from "@/components/sidebar/Sidebar";
 import { RightSidebar } from "@/components/inspector/RightSidebar";
-import { getBasePath, getAuthToken, getApiBaseUrl } from "@/lib/api/client";
-
+import { IconButton, Tooltip } from "@/components/ui";
+import { getAuthToken } from "@/lib/api/client";
+import {
+  getElectronAPI,
+  isElectronDesktop,
+  isElectronMac,
+  withBasePath,
+} from "@/lib/env";
 
 export default function MainLayout({
   children,
@@ -19,21 +37,49 @@ export default function MainLayout({
 }) {
   const router = useRouter();
   const pathname = usePathname() || "";
-  const { sessions, activeSessionId, openHistoryModal } = useSessionStore();
-  const { isMaximized } = useWorkbenchStore();
+  const { sessions, projects, activeSessionId, openHistoryModal } =
+    useSessionStore(
+      useShallow((s) => ({
+        sessions: s.sessions,
+        projects: s.projects,
+        activeSessionId: s.activeSessionId,
+        openHistoryModal: s.openHistoryModal,
+      }))
+    );
+  const isMaximized = useWorkbenchStore((s) => s.isMaximized);
   const {
     isRightSidebarOpen,
+    openRightSidebar,
     toggleRightSidebar,
     isLeftSidebarOpen,
     toggleLeftSidebar,
     setLeftSidebarHovered,
     toggleTerminal,
-  } = useUIStore();
+  } = useUIStore(
+    useShallow((s) => ({
+      isRightSidebarOpen: s.isRightSidebarOpen,
+      openRightSidebar: s.openRightSidebar,
+      toggleRightSidebar: s.toggleRightSidebar,
+      isLeftSidebarOpen: s.isLeftSidebarOpen,
+      toggleLeftSidebar: s.toggleLeftSidebar,
+      setLeftSidebarHovered: s.setLeftSidebarHovered,
+      toggleTerminal: s.toggleTerminal,
+    }))
+  );
 
   // 双向互锁防抖，彻底消除 Hover 抽搐抖动
   const isHoveringButtonRef = useRef(false);
   const isHoveringSidebarRef = useRef(false);
   const closeTimerRef = useRef<NodeJS.Timeout | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const currentSessionId = pathname.startsWith("/chat/")
     ? pathname.replace("/chat/", "")
@@ -42,6 +88,57 @@ export default function MainLayout({
   const activeSession = (sessions || []).find(
     (s) => s && s.id === currentSessionId && !s.is_archived
   );
+
+  // 顶栏右侧工作台快捷态势数据（仅订阅标量计数，防止高频流式重渲染；严格按会话隔离）
+  const pendingChangesCount = useWorkbenchStore((s) => {
+    const sid = currentSessionId || s.activeSessionId;
+    const sessionData = sid ? s.workbenchBySession[sid] : undefined;
+    const files = sessionData
+      ? sessionData.allDiffFiles || []
+      : !sid || sid === s.activeSessionId
+      ? s.allDiffFiles || []
+      : [];
+    return files.filter(
+      (f) => f.status !== "accepted" && f.status !== "rejected"
+    ).length;
+  });
+
+  const activeSubagentsCount = useWorkbenchStore((s) => {
+    const sid = currentSessionId || s.activeSessionId;
+    const sessionData = sid ? s.workbenchBySession[sid] : undefined;
+    const tabs = sessionData
+      ? sessionData.tabs || []
+      : !sid || sid === s.activeSessionId
+      ? s.tabs || []
+      : [];
+    const tabAgents = tabs.flatMap((t) =>
+      t.kind === "subagent-panel" ? t.agents || [] : []
+    );
+    const cached = sessionData?.cachedSubagents || [];
+    const seen = new Set<string>();
+    let count = 0;
+    // 实时 Tab 状态优先于缓存快照，避免已结束子代理被旧缓存覆盖误判为 running
+    for (const a of [...tabAgents, ...cached]) {
+      if (a && !seen.has(a.id)) {
+        seen.add(a.id);
+        if (a.status === "running") count += 1;
+      }
+    }
+    return count;
+  });
+
+  const hasTerminalTab = useWorkbenchStore((s) => {
+    const sid = currentSessionId || s.activeSessionId;
+    const sessionData = sid ? s.workbenchBySession[sid] : undefined;
+    const tabs = sessionData
+      ? sessionData.tabs || []
+      : !sid || sid === s.activeSessionId
+      ? s.tabs || []
+      : [];
+    return tabs.some((t) => t.kind === "terminal");
+  });
+
+  const runningProcessCount = useProcessStore((s) => s.runningProcesses.length);
 
   // 随着会话切换无缝切换右侧工作台（各会话 Tabs 独立隔离）
   useEffect(() => {
@@ -53,39 +150,29 @@ export default function MainLayout({
   const [isDesktopMac, setIsDesktopMac] = useState(false);
 
   useEffect(() => {
-    if (typeof window !== "undefined") {
-      const isMac =
-        (window as any).electronAPI?.platform === "darwin" ||
-        (Boolean((window as any).electronAPI?.isDesktop) && /Mac/i.test(navigator.userAgent));
-      setIsDesktopMac(isMac);
-    }
+    setIsDesktopMac(isElectronMac());
   }, []);
 
   useEffect(() => {
     const initAuth = async () => {
       let token = getAuthToken();
-      const isDesktopEnv =
-        typeof window !== "undefined" &&
-        (Boolean((window as any).electronAPI?.isDesktop) ||
-          process.env.NEXT_PUBLIC_BASE_PATH === "");
+      const electronAPI = getElectronAPI();
+      const isDesktopEnv = isElectronDesktop();
 
-      // 桌面端本地伴生模式：无 Token 时自动发起静默免密登录
-      if (!token && isDesktopEnv) {
+      if (
+        !token &&
+        isDesktopEnv &&
+        typeof electronAPI?.silentLogin === "function"
+      ) {
         try {
-          const res = await fetch(`${getApiBaseUrl()}/api/auth/silent-login`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-          });
-          if (res.ok) {
-            const data = await res.json();
-            if (data?.access_token) {
-              localStorage.setItem("genesis_auth_token", data.access_token);
-              const maxAge = data.expires_in || 2592000;
-              document.cookie = `genesis_auth_token=${encodeURIComponent(
-                data.access_token
-              )}; path=/; max-age=${maxAge}; SameSite=Lax;`;
-              token = data.access_token;
-            }
+          const data = await electronAPI.silentLogin();
+          if (data?.access_token) {
+            localStorage.setItem("genesis_auth_token", data.access_token);
+            const maxAge = data.expires_in || 43200;
+            document.cookie = `genesis_auth_token=${encodeURIComponent(
+              data.access_token
+            )}; path=/; max-age=${maxAge}; SameSite=Lax;`;
+            token = data.access_token;
           }
         } catch (e) {
           console.warn("Desktop silent login failed:", e);
@@ -93,7 +180,7 @@ export default function MainLayout({
       }
 
       if (!token) {
-        window.location.href = `${getBasePath()}/login`;
+        window.location.href = withBasePath("/login");
         return;
       }
       setIsAuthorized(true);
@@ -105,15 +192,20 @@ export default function MainLayout({
   // 保持滑动无感续期与多账号切换数据隔离，并监听跨 Tab 登出广播
   useEffect(() => {
     const handleRemoteLogout = () => {
-      useSessionStore.getState().resetSessionStore();
-      useChatStore.getState().resetChatStore();
-      localStorage.removeItem("genesis_auth_token");
-      document.cookie =
-        "genesis_auth_token=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax";
-      window.location.href = `${getBasePath()}/login`;
+      import("@/stores/resetAllUserStores")
+        .then(({ resetAllUserStores }) => resetAllUserStores())
+        .catch(() => {
+          useSessionStore.getState().resetSessionStore();
+          useChatStore.getState().resetChatStore();
+          localStorage.removeItem("genesis_auth_token");
+        })
+        .finally(() => {
+          document.cookie =
+            "genesis_auth_token=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax";
+          window.location.href = withBasePath("/login");
+        });
     };
 
-    // 1. 原生跨标签页通信：BroadcastChannel
     let bc: BroadcastChannel | null = null;
     try {
       if (typeof window !== "undefined" && window.BroadcastChannel) {
@@ -126,9 +218,11 @@ export default function MainLayout({
       }
     } catch {}
 
-    // 2. 备用跨标签页通信：StorageEvent 监听
     const handleStorage = (e: StorageEvent) => {
-      if (e.key === "genesis_logout_timestamp" || (e.key === "genesis_auth_token" && !e.newValue)) {
+      if (
+        e.key === "genesis_logout_timestamp" ||
+        (e.key === "genesis_auth_token" && !e.newValue)
+      ) {
         handleRemoteLogout();
       }
     };
@@ -136,14 +230,10 @@ export default function MainLayout({
 
     return () => {
       window.removeEventListener("storage", handleStorage);
-      if (bc) {
-        bc.close();
-      }
+      if (bc) bc.close();
     };
   }, [router]);
 
-
-  // 鼠标进入切换按钮
   const handleButtonMouseEnter = () => {
     isHoveringButtonRef.current = true;
     if (closeTimerRef.current) {
@@ -155,7 +245,6 @@ export default function MainLayout({
     }
   };
 
-  // 鼠标离开切换按钮
   const handleButtonMouseLeave = () => {
     isHoveringButtonRef.current = false;
     if (!isLeftSidebarOpen) {
@@ -168,7 +257,6 @@ export default function MainLayout({
     }
   };
 
-  // 鼠标进入滑出的侧边栏
   const handleSidebarMouseEnter = () => {
     isHoveringSidebarRef.current = true;
     if (closeTimerRef.current) {
@@ -180,7 +268,6 @@ export default function MainLayout({
     }
   };
 
-  // 鼠标离开滑出的侧边栏
   const handleSidebarMouseLeave = () => {
     isHoveringSidebarRef.current = false;
     if (!isLeftSidebarOpen) {
@@ -193,7 +280,6 @@ export default function MainLayout({
     }
   };
 
-  // 点击切换侧边栏
   const handleToggleClick = () => {
     if (closeTimerRef.current) {
       clearTimeout(closeTimerRef.current);
@@ -202,10 +288,13 @@ export default function MainLayout({
     toggleLeftSidebar();
   };
 
-  // 全局 ⌘, 与 ⌘B 快捷键监听，以及 ^` 终端快捷键
+  // 全局 ⌘, 与 ⌘B 快捷键监听，以及 ⌘` 终端快捷键
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
-      if ((e.metaKey || e.ctrlKey) && (e.key === "`" || e.code === "Backquote")) {
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        (e.key === "`" || e.code === "Backquote")
+      ) {
         e.preventDefault();
         toggleTerminal();
       } else if ((e.metaKey || e.ctrlKey) && e.key === ",") {
@@ -224,43 +313,40 @@ export default function MainLayout({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [pathname, router, toggleLeftSidebar, toggleTerminal]);
 
-  // 未通过鉴权校验前，渲染静默深色底色，彻底杜绝侧边栏与页面闪烁
   if (!isAuthorized) {
-    return <div className="h-screen w-screen bg-[#090A0F]" />;
+    return <div className="h-screen w-screen bg-canvas" />;
   }
 
-  // 如果处于 /settings 路由，整页独占渲染 Codex 风格全屏设置页面
   if (pathname.startsWith("/settings")) {
     return <>{children}</>;
   }
 
+  const boundProject = activeSession?.project_id
+    ? (projects || []).find((p) => p && p.id === activeSession.project_id)
+    : null;
+
+  const showHeader = pathname !== "/login" && !pathname.startsWith("/marketplace");
+  const showTerminalCapsule = runningProcessCount > 0 || hasTerminalTab;
+
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#161618] text-[#ECECED] select-none">
-      {/* 
-        统一物理锚定的切换侧边栏按钮 (z-50)：
-        无论侧边栏处于展开还是收起状态，永远精确定位在 left-[220px] top-2，
-        - 展开时：正好处于侧边栏右上角搜索图标的右侧；
-        - 收起时：依然稳稳座落在同一个绝对物理位置，光标零位移！
-      */}
-      {/* 
-        统一物理锚定的常驻控制组 (z-50)：
-        侧边栏按钮 (PanelLeft) 放在最左侧，搜索按钮 (Search) 紧随其后！
-        固定在 left-3.5 top-2.5（收起与展开状态光标零位移原地驻留）
-      */}
-      {pathname !== "/login" && !pathname.startsWith("/marketplace") && (
+    <div className="flex h-screen w-screen overflow-hidden bg-canvas text-fg-primary select-none">
+      {/* 统一物理锚定的常驻控制组 (z-50)：PanelLeft (⌘B) + Search (⌘K) */}
+      {showHeader && (
         <div
-          className={`fixed top-2.5 z-50 flex items-center gap-0.5 pointer-events-auto app-no-drag transition-[left] duration-300 ${
-            isDesktopMac ? "left-[78px]" : "left-3.5"
+          className={`fixed top-2 z-50 flex items-center gap-0.5 pointer-events-auto app-no-drag transition-[left] duration-300 ${
+            isDesktopMac ? "left-[78px]" : "left-3"
           }`}
         >
-          {/* 按钮 1: 切换侧边栏 (PanelLeft ⌘B) - 位于最左侧 */}
-          <div className="relative group">
-            <button
-              type="button"
+          <Tooltip
+            content={isLeftSidebarOpen ? "收起侧边栏" : "展开侧边栏"}
+            shortcut="⌘B"
+            align="start"
+          >
+            <IconButton
+              size="sm"
               onClick={handleToggleClick}
               onMouseEnter={handleButtonMouseEnter}
               onMouseLeave={handleButtonMouseLeave}
-              className="w-6 h-6 flex items-center justify-center rounded-md text-[#8E8E93] hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
               aria-label={isLeftSidebarOpen ? "收起侧边栏" : "展开侧边栏"}
             >
               {isLeftSidebarOpen ? (
@@ -268,123 +354,191 @@ export default function MainLayout({
               ) : (
                 <PanelLeftOpen className="w-3.5 h-3.5" />
               )}
-            </button>
-            {/* Tooltip: 切换侧边栏 ⌘B */}
-            <div className="absolute top-full left-0 mt-1.5 hidden group-hover:flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#1B1B1F] border border-[#2C2C33] text-[11px] text-white shadow-2xl whitespace-nowrap z-50 pointer-events-none">
-              <span>{isLeftSidebarOpen ? "收起侧边栏" : "展开侧边栏"}</span>
-              <span className="text-[#8E8E93] font-mono text-[10px]">⌘B</span>
-            </div>
-          </div>
+            </IconButton>
+          </Tooltip>
 
-          {/* 按钮 2: 搜索 (Search ⌘K) */}
-          <div className="relative group">
-            <button
-              type="button"
+          <Tooltip content="搜索会话与历史" shortcut="⌘K" align="start">
+            <IconButton
+              size="sm"
               onClick={() => openHistoryModal("all")}
-              className="w-6 h-6 flex items-center justify-center rounded-md text-[#8E8E93] hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
               aria-label="搜索历史记录与命令"
             >
               <Search className="w-3.5 h-3.5" />
-            </button>
-            {/* Tooltip: 搜索 ⌘K */}
-            <div className="absolute top-full left-1/2 -translate-x-1/2 mt-1.5 hidden group-hover:flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#1B1B1F] border border-[#2C2C33] text-[11px] text-white shadow-2xl whitespace-nowrap z-50 pointer-events-none">
-              <span>搜索</span>
-              <span className="text-[#8E8E93] font-mono text-[10px]">⌘K</span>
-            </div>
-          </div>
+            </IconButton>
+          </Tooltip>
         </div>
       )}
 
-      {/* 1. Codex 左侧侧边栏体系 (260px) */}
+      {/* 1. 左侧项目与会话树 (240px) */}
       <Sidebar
         onSidebarMouseEnter={handleSidebarMouseEnter}
         onSidebarMouseLeave={handleSidebarMouseLeave}
       />
 
-      {/* 2. 主工作区：水平布局 (左侧主聊天区，右侧全高度检查器侧边栏) */}
-      <div className="flex-1 flex flex-row min-w-0 h-full overflow-hidden bg-[#161618] relative">
-        {/* 2.1 左侧主内容区 (包含顶部栏与内容舞台，设置 400px 最小宽度保护；最大化时隐藏防止闪跳) */}
+      {/* 2. 主工作区：中间同轴对话舞台 + 右侧复合工作台 */}
+      <div className="flex-1 flex flex-row min-w-0 h-full overflow-hidden bg-canvas relative">
         <div
           id="main-chat-container"
-          className={`flex-1 flex flex-col min-w-[400px] h-full overflow-hidden bg-[#161618] ${
+          className={`flex-1 flex flex-col min-w-[400px] h-full overflow-hidden bg-canvas ${
             isMaximized ? "hidden" : ""
           }`}
         >
-          {/* 顶部标题栏：纯黑色调无缝贯通 */}
-          {pathname !== "/login" && !pathname.startsWith("/marketplace") && (
-            <header
-              className="relative z-10 h-11 px-4 flex items-center shrink-0 bg-[#161618] border-b border-white/[0.06] transition-all duration-500 ease-out app-drag"
-            >
-              {/* 会话信息：收起时紧跟搜索按钮右侧，展开时 margin 归零 */}
+          {/* 顶部标题栏：Precision Graphite 1px hairline */}
+          {showHeader && (
+            <header className="relative z-10 h-11 px-4 flex items-center justify-between gap-3 shrink-0 bg-canvas border-b border-hairline transition-all duration-300 ease-out app-drag">
+              {/* 左侧会话面包屑 */}
               <div
-                className={`flex items-center gap-2 min-w-0 transition-[margin] duration-500 ease-out pointer-events-none select-none ${
+                className={`flex-1 flex items-center gap-2 min-w-0 transition-[margin] duration-300 ease-out pointer-events-none select-none ${
                   !isLeftSidebarOpen
-                    ? (isDesktopMac ? "ml-[136px]" : "ml-[58px]")
+                    ? isDesktopMac
+                      ? "ml-[136px]"
+                      : "ml-[60px]"
                     : "ml-0"
                 }`}
               >
-                {/* 会话上下文面包屑：绑定项目显示 📁 项目名 / 标题，独立对话显示 💬 标题 */}
-                {(() => {
-                  const boundProject = activeSession?.project_id
-                    ? (useSessionStore.getState().projects || []).find(
-                        (p) => p && p.id === activeSession.project_id
-                      )
-                    : null;
-                  if (boundProject) {
-                    return (
-                      <div
-                        className="flex items-center gap-1.5 text-xs font-medium text-white truncate max-w-lg"
-                        title={
-                          boundProject.folder_path
-                            ? `${boundProject.name} (${boundProject.folder_path})`
-                            : boundProject.name
-                        }
-                      >
-                        <Folder className="w-3.5 h-3.5 text-blue-400/90 shrink-0" />
-                        <span className="text-zinc-400 truncate max-w-[140px]">
-                          {boundProject.name}
-                        </span>
-                        <span className="text-zinc-600">/</span>
-                        <span className="truncate">
-                          {activeSession ? activeSession.title : "新对话"}
-                        </span>
-                      </div>
-                    );
-                  }
-                  return (
-                    <div className="flex items-center gap-2 text-xs font-medium text-white truncate max-w-md">
-                      <MessageSquare className="w-3.5 h-3.5 text-codex-muted shrink-0" />
-                      <span className="truncate">
-                        {activeSession ? activeSession.title : "新对话"}
-                      </span>
-                    </div>
-                  );
-                })()}
-
+                {boundProject ? (
+                  <div
+                    className="flex items-center gap-1.5 text-xs font-medium text-fg-primary min-w-0 max-w-lg"
+                    title={
+                      boundProject.folder_path
+                        ? `${boundProject.name} (${boundProject.folder_path})`
+                        : boundProject.name
+                    }
+                  >
+                    <Folder className="w-3.5 h-3.5 text-fg-muted shrink-0" />
+                    <span className="text-fg-secondary truncate max-w-[140px] shrink-0">
+                      {boundProject.name}
+                    </span>
+                    <span className="text-fg-muted shrink-0">/</span>
+                    <span className="truncate min-w-0">
+                      {activeSession ? activeSession.title : "新对话"}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2 text-xs font-medium text-fg-primary min-w-0 max-w-md">
+                    <MessageSquare className="w-3.5 h-3.5 text-fg-muted shrink-0" />
+                    <span className="truncate min-w-0">
+                      {activeSession ? activeSession.title : "新对话"}
+                    </span>
+                  </div>
+                )}
               </div>
+
+              {/* 右侧：工作台快捷态势胶囊组（未展开工作台时展示待审变更数、活跃子代理数、终端运行指示） */}
+              {!isRightSidebarOpen && (
+                <div
+                  data-testid="workbench-status-capsules"
+                  className="flex items-center gap-1.5 shrink-0 app-no-drag"
+                >
+                  {pendingChangesCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        useWorkbenchStore
+                          .getState()
+                          .openChangesTab(
+                            undefined,
+                            true,
+                            currentSessionId || undefined
+                          );
+                        openRightSidebar();
+                      }}
+                      className="h-7 px-2 rounded-ctrl bg-surface border border-hairline hover:bg-hover hover:border-strong text-2xs font-mono tabular-nums text-fg-secondary hover:text-fg-primary inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                      title={`查看 ${pendingChangesCount} 项待审变更`}
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-status-warning shrink-0" />
+                      <GitCompareArrows className="w-3 h-3 text-fg-muted" />
+                      <span>待审 {pendingChangesCount}</span>
+                    </button>
+                  )}
+
+                  {activeSubagentsCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        useWorkbenchStore
+                          .getState()
+                          .openSubagentPanel(
+                            currentSessionId || undefined,
+                            true
+                          );
+                        openRightSidebar();
+                      }}
+                      className="h-7 px-2 rounded-ctrl bg-surface border border-hairline hover:bg-hover hover:border-strong text-2xs font-mono tabular-nums text-fg-secondary hover:text-fg-primary inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                      title={`查看 ${activeSubagentsCount} 个活跃子代理`}
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-accent animate-pulse shrink-0" />
+                      <Bot className="w-3 h-3 text-fg-muted" />
+                      <span>代理 {activeSubagentsCount}</span>
+                    </button>
+                  )}
+
+                  {showTerminalCapsule && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        useWorkbenchStore
+                          .getState()
+                          .openTerminalTab(currentSessionId || undefined);
+                        openRightSidebar();
+                      }}
+                      className="h-7 px-2 rounded-ctrl bg-surface border border-hairline hover:bg-hover hover:border-strong text-2xs font-mono tabular-nums text-fg-secondary hover:text-fg-primary inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                      title={
+                        runningProcessCount > 0
+                          ? `${runningProcessCount} 个后台进程运行中`
+                          : "打开工作台终端"
+                      }
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full bg-status-success shrink-0 ${
+                          runningProcessCount > 0 ? "animate-pulse" : ""
+                        }`}
+                      />
+                      <Terminal className="w-3 h-3 text-fg-muted" />
+                      <span>
+                        {runningProcessCount > 0
+                          ? `终端 ${runningProcessCount}`
+                          : "终端"}
+                      </span>
+                    </button>
+                  )}
+
+                  <Tooltip content="展开工作台" align="end">
+                    <IconButton
+                      size="sm"
+                      onClick={toggleRightSidebar}
+                      aria-label="展开工作台"
+                    >
+                      <PanelRight className="w-3.5 h-3.5" />
+                    </IconButton>
+                  </Tooltip>
+                </div>
+              )}
             </header>
           )}
 
           {/* 主内容舞台 */}
-          <main className="flex-1 overflow-hidden relative select-text flex flex-col min-h-0 min-w-0 bg-[#161618]">
+          <main className="flex-1 overflow-hidden relative select-text flex flex-col min-h-0 min-w-0 bg-canvas">
             {children}
           </main>
         </div>
 
-        {/* 2.2 Codex 同款一体化工作台 (整合多Tab、实时Markdown排版、智能Diff、VS Code唤醒与并排文件树) */}
+        {/* 2.2 右侧一体化工作台 */}
         <RightSidebar />
       </div>
 
-      {/* 当右侧边栏收起时，全局右上角常驻展开按钮：支持包括 /marketplace 在内的所有页面 */}
-      {pathname !== "/login" && !isRightSidebarOpen && (
-        <button
-          type="button"
-          onClick={toggleRightSidebar}
-          title="展开侧边栏"
-          className="fixed top-2 right-2.5 z-40 w-7 h-7 flex items-center justify-center rounded-md text-[#8E8E93] hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer app-no-drag"
-        >
-          <PanelRight className="w-4 h-4" />
-        </button>
+      {/* /marketplace 等无聊天顶栏页面，右侧栏收起时保留轻量展开按钮 */}
+      {pathname.startsWith("/marketplace") && !isRightSidebarOpen && (
+        <div className="fixed top-2 right-2.5 z-40 app-no-drag">
+          <IconButton
+            size="sm"
+            onClick={toggleRightSidebar}
+            aria-label="展开工作台"
+            title="展开工作台"
+          >
+            <PanelRight className="w-4 h-4" />
+          </IconButton>
+        </div>
       )}
     </div>
   );

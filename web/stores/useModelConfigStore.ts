@@ -4,6 +4,7 @@ import {
   saveModelApi,
   deleteModelApi,
 } from "@/lib/api/models";
+import { extractUserIdFromJwt } from "@/lib/security";
 
 export interface CustomModelConfig {
   id: string;
@@ -11,14 +12,50 @@ export interface CustomModelConfig {
   modelId: string; // 实际模型名，如 "deepseek-chat"
   provider: "openai" | "anthropic"; // 协议标准
   baseUrl: string; // API Base URL
-  apiKey: string; // 用户的 API Key
+  apiKey: string; // 仅用于表单提交时的内存态字段，绝不持久化到 localStorage
+  maskedApiKey?: string; // 后端返回的脱敏掩码（如 sk-****abcd）
+  hasApiKey?: boolean; // 后端是否已加密保存该模型密钥
   isDefault?: boolean; // 是否设为默认
   temperature?: number;
   maxTokens?: number;
   contextWindow?: number; // 最大上下文容量，如 1048576 (1M)
 }
 
-const STORAGE_KEY = "genesis_custom_models_v2";
+const LEGACY_STORAGE_KEY = "genesis_custom_models_v2";
+const STORAGE_KEY_PREFIX = "genesis_custom_models_v3_";
+
+function getUserStorageKey(): string {
+  if (typeof window === "undefined") {
+    return `${STORAGE_KEY_PREFIX}anonymous`;
+  }
+  const token = localStorage.getItem("genesis_auth_token");
+  const uid = extractUserIdFromJwt(token);
+  return `${STORAGE_KEY_PREFIX}${uid}`;
+}
+
+function maskLocalHint(rawKey: string): string {
+  const cleaned = (rawKey || "").trim();
+  if (!cleaned) return "";
+  if (cleaned.includes("****")) return cleaned;
+  if (cleaned.length <= 8) return "****";
+  return `${cleaned.slice(0, 3)}****${cleaned.slice(-4)}`;
+}
+
+/**
+ * 脱敏清洗：绝不把明文 apiKey 留在前端 Store 持久化缓存或 localStorage 中
+ */
+function stripPlaintextKey(model: CustomModelConfig): CustomModelConfig {
+  const raw = (model.apiKey || "").trim();
+  const hasRealKey = Boolean(raw && !raw.includes("****"));
+  const masked =
+    model.maskedApiKey || (hasRealKey ? maskLocalHint(raw) : "");
+  return {
+    ...model,
+    apiKey: "",
+    maskedApiKey: masked,
+    hasApiKey: Boolean(model.hasApiKey || hasRealKey || masked),
+  };
+}
 
 interface ModelConfigState {
   models: CustomModelConfig[];
@@ -36,6 +73,7 @@ interface ModelConfigState {
   updateModel: (id: string, updates: Partial<CustomModelConfig>) => void;
   deleteModel: (id: string) => void;
   setDefaultModel: (id: string) => void;
+  resetModelConfigStore: () => void;
 }
 
 function loadStoredModels(): { models: CustomModelConfig[]; activeId: string } {
@@ -43,12 +81,18 @@ function loadStoredModels(): { models: CustomModelConfig[]; activeId: string } {
     return { models: [], activeId: "" };
   }
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    // 清理历史上可能留存明文 apiKey 的旧版存储键
+    if (localStorage.getItem(LEGACY_STORAGE_KEY)) {
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
+    }
+    const raw = localStorage.getItem(getUserStorageKey());
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        const defaultItem = parsed.find((m: CustomModelConfig) => m.isDefault) || parsed[0];
-        return { models: parsed, activeId: defaultItem.id };
+        const sanitized = parsed.map((m: CustomModelConfig) => stripPlaintextKey(m));
+        const defaultItem =
+          sanitized.find((m: CustomModelConfig) => m.isDefault) || sanitized[0];
+        return { models: sanitized, activeId: defaultItem.id };
       }
     }
   } catch (e) {
@@ -60,7 +104,9 @@ function loadStoredModels(): { models: CustomModelConfig[]; activeId: string } {
 function saveModels(models: CustomModelConfig[]) {
   if (typeof window === "undefined") return;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(models));
+    localStorage.removeItem(LEGACY_STORAGE_KEY);
+    const sanitized = models.map(stripPlaintextKey);
+    localStorage.setItem(getUserStorageKey(), JSON.stringify(sanitized));
   } catch (e) {
     console.error("持久化自定义模型异常:", e);
   }
@@ -80,18 +126,22 @@ export const useModelConfigStore = create<ModelConfigState>((set, get) => {
       try {
         const remote = await fetchModelsApi();
         if (Array.isArray(remote)) {
+          const sanitizedRemote = remote.map(stripPlaintextKey);
           const currentActive = get().activeModelId;
-          const defaultItem = remote.find((m) => m.isDefault) || remote[0];
-          const nextActiveId = remote.some((m) => m.id === currentActive)
+          const defaultItem =
+            sanitizedRemote.find((m) => m.isDefault) || sanitizedRemote[0];
+          const nextActiveId = sanitizedRemote.some((m) => m.id === currentActive)
             ? currentActive
-            : (defaultItem ? defaultItem.id : "");
+            : defaultItem
+            ? defaultItem.id
+            : "";
 
           set({
-            models: remote,
+            models: sanitizedRemote,
             activeModelId: nextActiveId,
             isLoading: false,
           });
-          saveModels(remote);
+          saveModels(sanitizedRemote);
           return;
         }
       } catch (err) {
@@ -121,34 +171,47 @@ export const useModelConfigStore = create<ModelConfigState>((set, get) => {
     addModel: (modelIn) => {
       const newId = `model-${Date.now()}`;
       const shouldBeDefault = modelIn.isDefault ?? get().models.length === 0;
-      const newModel: CustomModelConfig = {
+      const submitPayload: CustomModelConfig = {
         ...modelIn,
         id: newId,
         isDefault: shouldBeDefault,
       };
+      const sanitizedModel = stripPlaintextKey(submitPayload);
 
       let updatedModels = [...get().models];
-      if (newModel.isDefault) {
+      if (sanitizedModel.isDefault) {
         updatedModels = updatedModels.map((m) => ({ ...m, isDefault: false }));
       }
-      updatedModels.push(newModel);
+      updatedModels.push(sanitizedModel);
       saveModels(updatedModels);
       set({
         models: updatedModels,
         activeModelId: newId,
       });
 
-      // 同步物理落库
-      saveModelApi(newModel).catch((err) => {
-        console.warn("saveModelApi failed:", err);
-      });
+      // 仅将明文密钥一次性提交至后端加密存储，后端返回脱敏对象后同步回前端状态
+      saveModelApi(submitPayload)
+        .then((saved) => {
+          if (!saved?.id) return;
+          const nextList = get().models.map((m) =>
+            m.id === saved.id ? stripPlaintextKey(saved) : m
+          );
+          saveModels(nextList);
+          set({ models: nextList });
+        })
+        .catch((err) => {
+          console.warn("saveModelApi failed:", err);
+        });
 
       return newId;
     },
 
     updateModel: (id, updates) => {
+      const currentTarget = get().models.find((m) => m.id === id);
+      const rawKeySubmitted = (updates.apiKey || "").trim();
+
       let updatedModels = get().models.map((m) =>
-        m.id === id ? { ...m, ...updates } : m
+        m.id === id ? stripPlaintextKey({ ...m, ...updates }) : m
       );
 
       if (updates.isDefault) {
@@ -160,11 +223,25 @@ export const useModelConfigStore = create<ModelConfigState>((set, get) => {
       saveModels(updatedModels);
       set({ models: updatedModels });
 
-      const target = updatedModels.find((m) => m.id === id);
-      if (target) {
-        saveModelApi(target).catch((err) => {
-          console.warn("saveModelApi update failed:", err);
-        });
+      const sanitizedTarget = updatedModels.find((m) => m.id === id);
+      if (sanitizedTarget) {
+        const submitPayload: CustomModelConfig = {
+          ...(currentTarget || sanitizedTarget),
+          ...sanitizedTarget,
+          apiKey: rawKeySubmitted,
+        };
+        saveModelApi(submitPayload)
+          .then((saved) => {
+            if (!saved?.id) return;
+            const nextList = get().models.map((m) =>
+              m.id === saved.id ? stripPlaintextKey(saved) : m
+            );
+            saveModels(nextList);
+            set({ models: nextList });
+          })
+          .catch((err) => {
+            console.warn("saveModelApi update failed:", err);
+          });
       }
     },
 
@@ -195,10 +272,25 @@ export const useModelConfigStore = create<ModelConfigState>((set, get) => {
 
       const target = updatedModels.find((m) => m.id === id);
       if (target) {
-        saveModelApi(target).catch((err) => {
+        saveModelApi({ ...target, apiKey: "" }).catch((err) => {
           console.warn("saveModelApi setDefault failed:", err);
         });
       }
+    },
+
+    resetModelConfigStore: () => {
+      if (typeof window !== "undefined") {
+        try {
+          localStorage.removeItem(LEGACY_STORAGE_KEY);
+          localStorage.removeItem(getUserStorageKey());
+        } catch {}
+      }
+      set({
+        models: [],
+        activeModelId: "",
+        isConfigModalOpen: false,
+        isLoading: false,
+      });
     },
   };
 });

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useMemo, useCallback, useEffect } from "react";
+import React, { useState, useMemo, useCallback, useEffect, useRef } from "react";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import {
@@ -13,10 +13,12 @@ import {
   Folders,
   Radio,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { MarkdownRenderer } from "@/components/chat/MarkdownRenderer";
 import { useCanvasStore } from "@/stores/useCanvasStore";
 import { DiffFileItem, useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { useLocalWorkspace } from "@/hooks/useLocalWorkspace";
+import { isElectronDesktop } from "@/lib/env";
 
 const EMPTY_DIFF_FILES: DiffFileItem[] = [];
 import { useSessionStore } from "@/stores/useSessionStore";
@@ -155,15 +157,21 @@ export function FileExplorerTabView({
   onSelectFile,
 }: FileExplorerTabViewProps) {
   const router = useRouter();
-  const { activeProjectId, activeSessionId, sessions, projects, updateProject } = useSessionStore();
+  const { activeProjectId, activeSessionId, sessions, projects, updateProject } =
+    useSessionStore(
+      useShallow((s) => ({
+        activeProjectId: s.activeProjectId,
+        activeSessionId: s.activeSessionId,
+        sessions: s.sessions,
+        projects: s.projects,
+        updateProject: s.updateProject,
+      }))
+    );
   const activeSession = (sessions || []).find((s) => s && s.id === activeSessionId);
   const resolvedProjectId = activeSession?.project_id || activeProjectId || null;
   const currentProject = (projects || []).find((p) => p && p.id === resolvedProjectId);
 
-  const isDesktopEnv =
-    typeof window !== "undefined" &&
-    (Boolean((window as any).electronAPI?.isDesktop) ||
-      process.env.NEXT_PUBLIC_BASE_PATH === "");
+  const isDesktopEnv = isElectronDesktop();
 
   const {
     status: localStatus,
@@ -190,7 +198,14 @@ export function FileExplorerTabView({
     activeArtifactId,
     updateCurrentContent,
     saveToLocalDisk,
-  } = useCanvasStore();
+  } = useCanvasStore(
+    useShallow((s) => ({
+      artifacts: s.artifacts,
+      activeArtifactId: s.activeArtifactId,
+      updateCurrentContent: s.updateCurrentContent,
+      saveToLocalDisk: s.saveToLocalDisk,
+    }))
+  );
 
   const [serverTree, setServerTree] = useState<WorkspaceFileNode[]>([]);
   const [serverWorkspaceName, setServerWorkspaceName] = useState<string>("");
@@ -373,12 +388,14 @@ export function FileExplorerTabView({
       window.removeEventListener("genesis:workspace-refresh", handleWorkspaceRefresh);
     };
   }, [
+    isDesktopEnv,
     localStatus,
     activeSession?.id,
     resolvedProjectId,
     selectedFilePath,
     activeArtifact?.filePath,
     updateCurrentContent,
+    applyServerTreeResponse,
   ]);
 
   // 保存到本地磁盘
@@ -438,6 +455,30 @@ export function FileExplorerTabView({
     },
     [artifacts, localStatus, resolvedProjectId, activeSession?.id, onSelectFile]
   );
+
+  // 自动回填兜底：当 CommandPaletteModal 或外部切换 selectedFilePath 且画布内容为空时自动拉取文件内容
+  const autoLoadedPathRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!selectedFilePath) {
+      autoLoadedPathRef.current = null;
+      return;
+    }
+    if (!isDesktopEnv && localStatus === "LOADING") {
+      return;
+    }
+    const loadKey = `${localStatus}:${selectedFilePath}`;
+    const matchingArtifact = Object.values(artifacts).find(
+      (a) => a.filePath === selectedFilePath || a.id === selectedFilePath
+    );
+    const hasContent = Boolean(
+      matchingArtifact && matchingArtifact.currentContent && matchingArtifact.currentContent.length > 0
+    );
+    if (hasContent || autoLoadedPathRef.current === loadKey) {
+      return;
+    }
+    autoLoadedPathRef.current = loadKey;
+    void handleSelectFileItem(selectedFilePath);
+  }, [selectedFilePath, artifacts, handleSelectFileItem, isDesktopEnv, localStatus]);
 
   // 左右拖拽调整文件树宽度
   const handleTreeResizeStart = (e: React.MouseEvent) => {
@@ -599,6 +640,8 @@ export function FileExplorerTabView({
                 key={activeArtifact.id || selectedFilePath || "code"}
                 value={activeArtifact.currentContent}
                 language={activeArtifact.language || "typescript"}
+                filePath={currentFilePath}
+                sessionId={activeSessionId}
                 onChange={(val) => updateCurrentContent(val)}
                 onSave={handleSaveToDisk}
                 readOnly={false}

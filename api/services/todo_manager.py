@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import json
 import logging
 from typing import Any, Optional
@@ -6,9 +7,17 @@ logger = logging.getLogger("genesis.todo_manager")
 
 
 class TodoManager:
-    """会话任务状态机管理器：维护会话级 todos 列表并提供格式化快照"""
+    """会话任务状态机管理器：维护有界 LRU 会话级 todos 列表并提供格式化快照"""
 
-    _session_todos: dict[str, list[dict[str, Any]]] = {}
+    _MAX_CACHED_SESSIONS: int = 256
+    _session_todos: "OrderedDict[str, list[dict[str, Any]]]" = OrderedDict()
+
+    @classmethod
+    def _put_cached(cls, sid: str, items: list[dict[str, Any]]) -> None:
+        cls._session_todos.pop(sid, None)
+        cls._session_todos[sid] = items
+        while len(cls._session_todos) > cls._MAX_CACHED_SESSIONS:
+            cls._session_todos.popitem(last=False)
 
     @classmethod
     def set_todos(cls, session_id: str, todos: Any) -> None:
@@ -52,14 +61,16 @@ class TodoManager:
                         "status": "pending",
                     }
                 )
-        cls._session_todos[str(session_id)] = valid_todos
+        cls._put_cached(str(session_id), valid_todos)
         logger.info("会话 [%s] 更新待办任务状态机，共 %d 项", session_id, len(valid_todos))
 
     @classmethod
     def get_todos(cls, session_id: str) -> list[dict[str, Any]]:
         """获取指定会话当前的 Todo 列表，支持从数据库自动恢复"""
         sid = str(session_id)
-        if sid not in cls._session_todos:
+        if sid in cls._session_todos:
+            cls._session_todos.move_to_end(sid)
+        else:
             try:
                 from core.sqlite_db import get_db_connection
                 with get_db_connection() as conn:

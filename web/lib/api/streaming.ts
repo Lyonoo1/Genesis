@@ -171,6 +171,61 @@ export type SSEEventHandler = (msg: SSEEventCallback) => void;
 /**
  * 生产级 SSE 流解析器：处理 TCP 分包/粘包与事件解析
  */
+export class SSEHttpError extends Error {
+  public readonly status: number;
+
+  constructor(status: number, message?: string) {
+    super(message || `SSE 连接失败 (${status})`);
+    this.name = "SSEHttpError";
+    this.status = status;
+  }
+}
+
+function dispatchSSEBlock(block: string, onEvent: SSEEventHandler): void {
+  if (!block.trim()) return;
+
+  let currentEvent: SSEEventType = "text_delta";
+  let hasEvent = false;
+  let hasData = false;
+  const dataLines: string[] = [];
+
+  const lines = block.split("\n");
+  for (const line of lines) {
+    if (!line || line.startsWith(":")) continue; // 忽略空行与 SSE 注释心跳（如 : ping）
+    if (line.startsWith("event:")) {
+      currentEvent = line.slice(6).trim() as SSEEventType;
+      hasEvent = true;
+    } else if (line.startsWith("data:")) {
+      let value = line.slice(5);
+      // 按 WHATWG SSE 规范仅剥离一个可选前导空格
+      if (value.startsWith(" ")) {
+        value = value.slice(1);
+      }
+      dataLines.push(value);
+      hasData = true;
+    }
+  }
+
+  if (!hasEvent && !hasData) return;
+
+  const rawData = dataLines.join("\n");
+  let parsedData: unknown = rawData;
+  if (rawData) {
+    try {
+      parsedData = JSON.parse(rawData);
+    } catch {
+      parsedData = rawData;
+    }
+  } else if (currentEvent === "done") {
+    parsedData = {};
+  }
+
+  onEvent({
+    event: currentEvent,
+    data: parsedData,
+  } as SSEEventCallback);
+}
+
 export async function parseSSEStream(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   onEvent: SSEEventHandler,
@@ -186,51 +241,29 @@ export async function parseSSEStream(
       }
 
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        buffer += decoder.decode();
+        break;
+      }
 
-      buffer += decoder.decode(value, { stream: true });
+      // 统一规范 CRLF / CR 为 LF，避免反代或 Windows 后端发出的 \r\n\r\n 导致解析积压
+      const chunk = decoder.decode(value, { stream: true }).replace(/\r\n?/g, "\n");
+      buffer += chunk;
 
       // 以双换行分割 SSE message block
       const blocks = buffer.split("\n\n");
       buffer = blocks.pop() || "";
 
       for (const block of blocks) {
-        if (!block.trim()) continue;
+        dispatchSSEBlock(block, onEvent);
+      }
+    }
 
-        let currentEvent: SSEEventType = "text_delta";
-        let hasEvent = false;
-        let hasData = false;
-        let rawData = "";
-
-        const lines = block.split("\n");
-        for (const line of lines) {
-          if (line.startsWith(":")) continue; // 忽略 SSE 注释心跳（如 : ping）
-          if (line.startsWith("event:")) {
-            currentEvent = line.slice(6).trim() as SSEEventType;
-            hasEvent = true;
-          } else if (line.startsWith("data:")) {
-            rawData = line.slice(5).trim();
-            hasData = true;
-          }
-        }
-
-        if (!hasEvent && !hasData) continue;
-
-        let parsedData: unknown = rawData;
-        if (rawData) {
-          try {
-            parsedData = JSON.parse(rawData);
-          } catch {
-            parsedData = rawData;
-          }
-        } else if (currentEvent === "done") {
-          parsedData = {};
-        }
-
-        onEvent({
-          event: currentEvent,
-          data: parsedData,
-        } as SSEEventCallback);
+    // 流正常 EOF 时冲刷最后未以 \n\n 结尾的残余事件
+    if (!signal?.aborted && buffer.trim()) {
+      const tailBlocks = buffer.replace(/\r\n?/g, "\n").split("\n\n");
+      for (const block of tailBlocks) {
+        dispatchSSEBlock(block, onEvent);
       }
     }
   } finally {
@@ -265,7 +298,7 @@ export async function readSSE(
   });
 
   if (!res.ok) {
-    throw new Error(`SSE 连接失败 (${res.status})`);
+    throw new SSEHttpError(res.status, `SSE 连接失败 (${res.status})`);
   }
   if (!res.body) {
     throw new Error("SSE 响应体为空");

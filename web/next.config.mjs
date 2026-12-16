@@ -4,7 +4,6 @@ const basePath = isDesktop ? "" : (process.env.NEXT_PUBLIC_BASE_PATH || "/genesi
 
 const nextConfig = {
   output: isDesktop ? "export" : undefined,
-  distDir: isDesktop ? "out" : ".next",
   basePath: basePath || undefined,
   assetPrefix: basePath || undefined,
   env: isDesktop
@@ -17,10 +16,10 @@ const nextConfig = {
     unoptimized: true,
   },
   eslint: {
-    ignoreDuringBuilds: true,
+    ignoreDuringBuilds: false,
   },
   typescript: {
-    ignoreBuildErrors: true,
+    ignoreBuildErrors: false,
   },
   ...(isDesktop
     ? {}

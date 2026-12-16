@@ -21,10 +21,13 @@ interface FileChangesCardProps {
 
 const EMPTY_DIFF_FILES: DiffFileItem[] = [];
 
-export function FileChangesCard({ files, sessionId }: FileChangesCardProps) {
+export const FileChangesCard = React.memo(function FileChangesCard({
+  files,
+  sessionId,
+}: FileChangesCardProps) {
   const [isExpanded, setIsExpanded] = useState(false);
 
-  const { openChangesTab } = useWorkbenchStore();
+  const openChangesTab = useWorkbenchStore((s) => s.openChangesTab);
   const storeDiffFiles = useWorkbenchStore((s) => {
     const sid = sessionId || s.activeSessionId;
     if (!sid) return s.allDiffFiles || EMPTY_DIFF_FILES;
@@ -32,7 +35,7 @@ export function FileChangesCard({ files, sessionId }: FileChangesCardProps) {
     if (sessionData) return sessionData.allDiffFiles || EMPTY_DIFF_FILES;
     return sid === s.activeSessionId ? s.allDiffFiles || EMPTY_DIFF_FILES : EMPTY_DIFF_FILES;
   });
-  const { openRightSidebar } = useUIStore();
+  const openRightSidebar = useUIStore((s) => s.openRightSidebar);
 
   // 将消息中提取的变更与工作台 Store 中的实时审查状态 / patchId 合并
   const mergedFiles = useMemo(() => {
@@ -247,4 +250,4 @@ export function FileChangesCard({ files, sessionId }: FileChangesCardProps) {
       />
     </div>
   );
-}
+});

@@ -10,8 +10,10 @@ import {
   Trash2,
   Clock,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { Session } from "@/types";
 import { useSessionStore } from "@/stores/useSessionStore";
+import { Button, IconButton } from "@/components/ui";
 
 interface EditSessionModalProps {
   session: Session | null;
@@ -43,7 +45,13 @@ export function EditSessionModal({
   isOpen,
   onClose,
 }: EditSessionModalProps) {
-  const { projects, updateSessionDetails, deleteSession } = useSessionStore();
+  const { projects, updateSessionDetails, deleteSession } = useSessionStore(
+    useShallow((s) => ({
+      projects: s.projects,
+      updateSessionDetails: s.updateSessionDetails,
+      deleteSession: s.deleteSession,
+    }))
+  );
 
   const [title, setTitle] = useState("");
   const [projectId, setProjectId] = useState<string>("");
@@ -92,32 +100,32 @@ export function EditSessionModal({
   const availableProjects = (projects || []).filter((p) => p && !p.is_archived);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-in fade-in duration-150">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-canvas/75 backdrop-blur-sm animate-in fade-in duration-150">
       <div
-        className="w-full max-w-md bg-[#212124] border border-[#38383E] rounded-2xl shadow-2xl overflow-hidden text-[#ECECED] animate-in zoom-in-95 duration-150"
+        className="w-full max-w-md bg-elevated border border-strong rounded-modal overflow-hidden text-fg-primary animate-in zoom-in-95 duration-150"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 头部 */}
-        <div className="h-12 px-5 border-b border-[#2E2E33] flex items-center justify-between bg-[#262629]">
+        <div className="h-11 px-4 border-b border-hairline flex items-center justify-between bg-panel">
           <div className="flex items-center gap-2">
-            <MessageSquare className="w-4 h-4 text-[#8E8E93]" />
-            <h3 className="text-sm font-medium text-white">修改对话信息</h3>
+            <MessageSquare className="w-4 h-4 text-fg-muted" />
+            <h3 className="text-sm font-medium text-fg-primary">修改对话信息</h3>
           </div>
-          <button
-            type="button"
+          <IconButton
+            size="xs"
             onClick={onClose}
-            className="p-1 rounded text-[#8E8E93] hover:text-white hover:bg-white/[0.08] transition-colors"
+            aria-label="关闭弹窗"
           >
             <X className="w-4 h-4" />
-          </button>
+          </IconButton>
         </div>
 
         {/* 表单 */}
         <form onSubmit={handleSave} className="p-5 space-y-4 text-xs">
           {/* 1. 对话标题 */}
           <div className="space-y-1.5">
-            <label className="text-[12px] font-medium text-[#A1A1AA]">
-              对话标题 <span className="text-accent-coral">*</span>
+            <label className="text-xs font-medium text-fg-secondary">
+              对话标题 <span className="text-status-danger">*</span>
             </label>
             <input
               type="text"
@@ -126,111 +134,99 @@ export function EditSessionModal({
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="请输入对话标题"
-              className="w-full h-9 px-3 rounded-lg bg-[#18181A] border border-[#323238] text-white text-xs outline-none focus:border-white/30 transition-all placeholder-[#71717A]"
+              className="w-full h-9 px-3 rounded-ctrl bg-canvas border border-hairline text-fg-primary text-xs outline-none focus:border-accent transition-colors placeholder:text-fg-muted"
             />
           </div>
 
           {/* 2. 所属项目选择 */}
           <div className="space-y-1.5">
-            <label className="text-[12px] font-medium text-[#A1A1AA] flex items-center gap-1.5">
-              <Folder className="w-3.5 h-3.5 text-[#8E8E93]" />
+            <label className="text-xs font-medium text-fg-secondary flex items-center gap-1.5">
+              <Folder className="w-3.5 h-3.5 text-fg-muted" />
               <span>所属项目</span>
             </label>
             <select
               value={projectId}
               onChange={(e) => setProjectId(e.target.value)}
-              className="w-full h-9 px-3 rounded-lg bg-[#18181A] border border-[#323238] text-white text-xs outline-none focus:border-white/30 transition-all cursor-pointer"
+              className="w-full h-9 px-3 rounded-ctrl bg-canvas border border-hairline text-fg-primary text-xs outline-none focus:border-accent transition-colors cursor-pointer"
             >
-              <option value="" className="bg-[#212124] text-[#A1A1AA]">
+              <option value="" className="bg-elevated text-fg-secondary">
                 无项目（独立会话）
               </option>
               {availableProjects.map((p) => (
-                <option key={p.id} value={p.id} className="bg-[#212124] text-white">
-                  📁 {p.name}
+                <option key={p.id} value={p.id} className="bg-elevated text-fg-primary">
+                  {p.name}
                 </option>
               ))}
             </select>
           </div>
 
           {/* 3. 置顶与归档切换 */}
-          <div className="p-3 rounded-xl bg-[#18181A] border border-[#323238] space-y-3">
+          <div className="p-3 rounded-card bg-surface border border-hairline space-y-3">
             <label className="flex items-center justify-between cursor-pointer select-none">
               <div className="flex items-center gap-2">
-                <Pin className="w-3.5 h-3.5 text-[#8E8E93]" />
-                <span className="text-[12px] text-[#ECECED]">置顶此会话</span>
+                <Pin className="w-3.5 h-3.5 text-fg-muted" />
+                <span className="text-xs text-fg-primary">置顶此会话</span>
               </div>
               <input
                 type="checkbox"
                 checked={pinned}
                 onChange={(e) => setPinned(e.target.checked)}
-                className="w-4 h-4 rounded bg-[#212124] border-[#383842] text-accent-green focus:ring-0 cursor-pointer"
+                className="w-4 h-4 rounded-ctrl bg-canvas border border-strong accent-[var(--accent)] cursor-pointer"
               />
             </label>
 
-            <div className="border-t border-[#26262B]" />
+            <div className="border-t border-hairline" />
 
             <label className="flex items-center justify-between cursor-pointer select-none">
               <div className="flex items-center gap-2">
-                <Archive className="w-3.5 h-3.5 text-[#8E8E93]" />
-                <span className="text-[12px] text-[#ECECED]">归档此会话</span>
+                <Archive className="w-3.5 h-3.5 text-fg-muted" />
+                <span className="text-xs text-fg-primary">归档此会话</span>
               </div>
               <input
                 type="checkbox"
                 checked={isArchived}
                 onChange={(e) => setIsArchived(e.target.checked)}
-                className="w-4 h-4 rounded bg-[#212124] border-[#383842] text-accent-green focus:ring-0 cursor-pointer"
+                className="w-4 h-4 rounded-ctrl bg-canvas border border-strong accent-[var(--accent)] cursor-pointer"
               />
             </label>
           </div>
 
           {/* 4. 时间元信息 (北京时间) */}
-          <div className="px-3 py-2 rounded-lg bg-white/[0.02] border border-[#2E2E33] space-y-1 text-[11px] text-[#7E7E82]">
+          <div className="px-3 py-2 rounded-card bg-panel border border-hairline space-y-1 text-2xs text-fg-muted">
             <div className="flex items-center justify-between">
               <span className="flex items-center gap-1.5">
-                <Clock className="w-3 h-3 text-[#7E7E82]" />
+                <Clock className="w-3 h-3 text-fg-muted" />
                 创建时间（北京时间）:
               </span>
-              <span className="text-[#A1A1AA] font-mono">
+              <span className="text-fg-secondary font-mono tabular-nums">
                 {formatToBeijingTime(session.created_at)}
               </span>
             </div>
             <div className="flex items-center justify-between">
               <span className="flex items-center gap-1.5">
-                <Clock className="w-3 h-3 text-[#7E7E82]" />
+                <Clock className="w-3 h-3 text-fg-muted" />
                 更新时间（北京时间）:
               </span>
-              <span className="text-[#A1A1AA] font-mono">
+              <span className="text-fg-secondary font-mono tabular-nums">
                 {formatToBeijingTime(session.updated_at)}
               </span>
             </div>
           </div>
 
           {/* 底部按钮组 */}
-          <div className="pt-3 border-t border-[#2E2E33] flex items-center justify-between">
-            <button
-              type="button"
-              onClick={handleDelete}
-              className="px-3 py-1.5 rounded-lg text-accent-coral hover:bg-accent-coral/10 flex items-center gap-1.5 transition-colors"
-            >
+          <div className="pt-3 border-t border-hairline flex items-center justify-between">
+            <Button variant="danger" size="sm" onClick={handleDelete}>
               <Trash2 className="w-3.5 h-3.5" />
               <span>删除会话</span>
-            </button>
+            </Button>
 
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onClose}
-                className="px-3.5 py-1.5 rounded-lg hover:bg-white/[0.06] text-[#A1A1AA] hover:text-white transition-colors"
-              >
+              <Button variant="ghost" size="sm" onClick={onClose}>
                 取消
-              </button>
-              <button
-                type="submit"
-                disabled={loading}
-                className="px-4 py-1.5 rounded-lg bg-white text-black font-medium hover:bg-white/90 transition-colors disabled:opacity-50"
-              >
+              </Button>
+              <Button variant="primary" size="sm" type="submit" loading={loading}>
                 {loading ? "保存中..." : "保存修改"}
-              </button>
+              </Button>
             </div>
           </div>
         </form>

@@ -46,6 +46,14 @@ async def create_server(
     user: AuthenticatedUser = Depends(get_current_user),
     repo: McpRepository = Depends(get_mcp_repository),
 ):
+    from core.ssrf_guard import validate_outbound_url
+    from services.mcp_client import ensure_local_mcp_command_allowed
+
+    if server_in.connection_type == "local_command":
+        ensure_local_mcp_command_allowed()
+    elif server_in.connection_type == "remote_url" and server_in.endpoint:
+        validate_outbound_url(server_in.endpoint, allow_localhost_if_configured=False)
+
     # 尝试主动探测工具
     discovered_tools = []
     temp_config = {
@@ -143,6 +151,13 @@ async def update_server(
     user: AuthenticatedUser = Depends(get_current_user),
     repo: McpRepository = Depends(get_mcp_repository),
 ):
+    from core.ssrf_guard import validate_outbound_url
+    from services.mcp_client import ensure_local_mcp_command_allowed
+
+    if update_in.command is not None:
+        ensure_local_mcp_command_allowed()
+    if update_in.endpoint:
+        validate_outbound_url(update_in.endpoint, allow_localhost_if_configured=False)
     return await repo.update(user.id, server_id, update_in)
 
 

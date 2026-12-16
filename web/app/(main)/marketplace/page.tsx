@@ -1,6 +1,8 @@
 "use client";
 
 import React, { useState } from "react";
+import { useRouter } from "next/navigation";
+import { useShallow } from "zustand/react/shallow";
 import {
   RotateCw,
   Settings,
@@ -10,14 +12,18 @@ import {
   Layers,
 } from "lucide-react";
 import { useMarketplaceStore, PluginItem } from "@/stores/useMarketplaceStore";
-import { useSettingsStore } from "@/stores/useSettingsStore";
 import { PluginCard } from "@/components/marketplace/PluginCard";
 import { PluginDetailModal } from "@/components/marketplace/PluginDetailModal";
 import { UploadPluginModal } from "@/components/marketplace/UploadPluginModal";
 
 export default function MarketplacePage() {
-  const { plugins, installedPluginIds } = useMarketplaceStore();
-  const { openSettingsModal } = useSettingsStore();
+  const router = useRouter();
+  const { plugins, installedPluginIds } = useMarketplaceStore(
+    useShallow((s) => ({
+      plugins: s.plugins,
+      installedPluginIds: s.installedPluginIds,
+    }))
+  );
 
   const [topTab, setTopTab] = useState<"skills" | "plugins">("skills");
   const [scopeFilter, setScopeFilter] = useState<"personal" | "system">("personal");
@@ -101,7 +107,7 @@ export default function MarketplacePage() {
           <button
             type="button"
             title="插件设置"
-            onClick={() => openSettingsModal("plugins")}
+            onClick={() => router.push("/settings?tab=plugins")}
             className="p-1.5 rounded-md text-[#8E8E93] hover:text-white hover:bg-white/[0.06] transition-colors"
           >
             <Settings className="w-3.5 h-3.5" />
@@ -141,7 +147,7 @@ export default function MarketplacePage() {
                     type="button"
                     onClick={() => {
                       setIsAddMenuOpen(false);
-                      openSettingsModal("plugins");
+                      router.push("/settings?tab=plugins");
                     }}
                     className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-white/[0.06] transition-colors"
                   >

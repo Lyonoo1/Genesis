@@ -1,4 +1,7 @@
 import ast
+import asyncio
+from collections import OrderedDict
+from contextvars import ContextVar
 import difflib
 import hashlib
 import json
@@ -6,6 +9,7 @@ import logging
 import math
 import os
 import re
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -30,7 +34,8 @@ FROZEN_STATIC_SYSTEM_PROMPT = (
     "你是 Genesis 智能编程助手与 Coding Agent，直接运行于用户本地工作区环境中。\n"
     "你拥有直接操纵工作区文件的内置工具（workspace__delete_file、workspace__write_file、"
     "workspace__edit_file、workspace__read_file、workspace__list_dir、workspace__execute_command、"
-    "workspace__grep_search、workspace__find_by_name、workspace__dispatch_subagent、workspace__todo_write）"
+    "workspace__grep_search、workspace__find_by_name、workspace__spawn_agent、workspace__wait_agent、"
+    "workspace__send_input、workspace__close_agent、workspace__todo_write）"
     "以及 MCP 和 Skills。\n\n"
     "【工具调用行为规范】：\n"
     "1. 意图定界与防过度行动（严格执行）：\n"
@@ -38,7 +43,7 @@ FROZEN_STATIC_SYSTEM_PROMPT = (
     "直接在回复的 Markdown 代码块中输出清晰可用的代码示例，严禁擅自调用 write_file、edit_file 或 execute_command 去修改或执行用户本地项目文件！\n"
     "   - 明确落盘需求（如明确指示'在项目中创建/修改文件'、'帮我写入项目'、'运行测试/命令'）：才允许调用文件与终端工具。\n"
     "2. 按需精准触发：仅当用户的指令明确需要查看、读写、删除文件、分析代码或执行命令时，才调用对应工具。\n"
-    "3. 架构探索与长链路任务：遇到代码库大范围调查或排查报错时，优先调用 workspace__dispatch_subagent 隔离探索；"
+    "3. 架构探索与长链路任务：遇到代码库大范围调查、并行实现或排查报错时，优先调用 workspace__spawn_agent / workspace__wait_agent 隔离协同执行；"
     "面对多步骤任务必须通过 workspace__todo_write 规划和维护任务状态。\n"
     "4. 严禁无故探测：面对普通问候（如'你好'、'hi'）、闲聊或通用知识咨询，严禁调用任何工具，请直接以自然亲切的文本回复。\n"
     "5. 拒绝推诿：当用户确实提出项目操作需求时，直接调用工具执行，严禁回答'我无法直接访问你的电脑'等推诿话术。\n"
@@ -69,6 +74,7 @@ class ContextTelemetry:
     dirty_files: list[str]
     estimated_cache_hit_ratio: float
     prefix_cache_stable: bool = True
+    attached_context_tokens: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -76,6 +82,7 @@ class ContextTelemetry:
             "frozen_prefix_tokens": self.frozen_prefix_tokens,
             "history_tokens": self.history_tokens,
             "working_memory_tokens": self.working_memory_tokens,
+            "attached_context_tokens": self.attached_context_tokens,
             "total_tokens": self.total_tokens,
             "folded_stubs_count": self.folded_stubs_count,
             "dirty_files": list(self.dirty_files),
@@ -233,11 +240,47 @@ class TokenMeter:
 class WorkspaceDirtyTracker:
     """监控并对比工作区文件状态：追踪 Agent 读写 Hash 与用户在右侧栏/外部磁盘的手动修改及回滚"""
 
+    MAX_TRACKED_SESSIONS = 128
+    MAX_FILES_PER_SESSION = 64
+    MAX_STORED_CONTENT_CHARS = 16384
+
     def __init__(self) -> None:
-        # session_id -> { normalized_rel_path: dict }
-        self._session_files: dict[str, dict[str, dict[str, Any]]] = {}
+        # session_id -> OrderedDict[normalized_rel_path, dict]
+        self._session_files: OrderedDict[str, OrderedDict[str, dict[str, Any]]] = OrderedDict()
         # session_id -> list[str] (待注入 <working_memory> 的告警列表)
-        self._pending_alerts: dict[str, list[str]] = {}
+        self._pending_alerts: OrderedDict[str, list[str]] = OrderedDict()
+
+    @classmethod
+    def _clip_content(cls, content: str) -> str:
+        text = content or ""
+        if len(text) <= cls.MAX_STORED_CONTENT_CHARS:
+            return text
+        half = cls.MAX_STORED_CONTENT_CHARS // 2
+        return f"{text[:half]}\n...[truncated for memory bound]...\n{text[-half:]}"
+
+    def _touch_session_files(self, sid: str) -> OrderedDict[str, dict[str, Any]]:
+        files_map = self._session_files.get(sid)
+        if files_map is None:
+            files_map = OrderedDict()
+            self._session_files[sid] = files_map
+        else:
+            self._session_files.move_to_end(sid)
+        while len(self._session_files) > self.MAX_TRACKED_SESSIONS:
+            evicted_sid, _ = self._session_files.popitem(last=False)
+            self._pending_alerts.pop(evicted_sid, None)
+        return files_map
+
+    def _put_file_entry(self, sid: str, norm_path: str, entry: dict[str, Any]) -> None:
+        files_map = self._touch_session_files(sid)
+        files_map[norm_path] = entry
+        files_map.move_to_end(norm_path)
+        while len(files_map) > self.MAX_FILES_PER_SESSION:
+            files_map.popitem(last=False)
+
+    def clear_session(self, session_id: str) -> None:
+        sid = str(session_id or "default")
+        self._session_files.pop(sid, None)
+        self._pending_alerts.pop(sid, None)
 
     @staticmethod
     def _normalize_path(path: str, workspace_root: Optional[str] = None) -> str:
@@ -347,12 +390,12 @@ class WorkspaceDirtyTracker:
             "mtime_ns": mtime_ns,
             "line_count": line_count,
             "last_action": action,
-            "last_content": content or "",
+            "last_content": self._clip_content(content or ""),
             "status": "Sync",
             "workspace_root": workspace_root,
             "last_alerted_sha256": full_sha,
         }
-        self._session_files.setdefault(sid, {})[norm_path] = entry
+        self._put_file_entry(sid, norm_path, entry)
         return entry
 
     def record_user_external_modification(
@@ -383,7 +426,7 @@ class WorkspaceDirtyTracker:
 
         generated_alerts: list[str] = []
         for sid in target_sids:
-            files_map = self._session_files.setdefault(sid, {})
+            files_map = self._touch_session_files(sid)
             existing = files_map.get(norm_path)
             baseline_content = (
                 old_content
@@ -414,22 +457,30 @@ class WorkspaceDirtyTracker:
                 existing["last_alerted_sha256"] = new_full_sha
                 existing["current_sha256"] = new_full_sha
                 existing["current_short_sha256"] = new_short_sha
-                existing["last_content"] = effective_new
+                existing["last_content"] = self._clip_content(effective_new)
+                files_map.move_to_end(norm_path)
             else:
-                files_map[norm_path] = {
-                    "path": norm_path,
-                    "last_agent_sha256": self.compute_sha256(baseline_content),
-                    "short_sha256": new_short_sha,
-                    "mtime_ns": None,
-                    "line_count": max(1, len(effective_new.splitlines())),
-                    "last_action": source,
-                    "last_content": effective_new,
-                    "status": "Stale (Modified externally)",
-                    "workspace_root": workspace_root,
-                    "last_alerted_sha256": new_full_sha,
-                }
+                self._put_file_entry(
+                    sid,
+                    norm_path,
+                    {
+                        "path": norm_path,
+                        "last_agent_sha256": self.compute_sha256(baseline_content),
+                        "short_sha256": new_short_sha,
+                        "mtime_ns": None,
+                        "line_count": max(1, len(effective_new.splitlines())),
+                        "last_action": source,
+                        "last_content": self._clip_content(effective_new),
+                        "status": "Stale (Modified externally)",
+                        "workspace_root": workspace_root,
+                        "last_alerted_sha256": new_full_sha,
+                    },
+                )
 
             q = self._pending_alerts.setdefault(sid, [])
+            self._pending_alerts.move_to_end(sid)
+            while len(self._pending_alerts) > self.MAX_TRACKED_SESSIONS:
+                self._pending_alerts.popitem(last=False)
             if alert not in q:
                 q.append(alert)
             generated_alerts.append(alert)
@@ -484,7 +535,7 @@ class WorkspaceDirtyTracker:
                                 if alert not in alerts:
                                     alerts.append(alert)
                                 entry["last_alerted_sha256"] = disk_sha
-                                entry["last_content"] = disk_text
+                                entry["last_content"] = self._clip_content(disk_text)
                         else:
                             # 恢复同步状态：文件内容已回退/恢复至 Agent 基准一致
                             if entry.get("status") != "Sync":
@@ -492,7 +543,7 @@ class WorkspaceDirtyTracker:
                                 entry["current_sha256"] = disk_sha
                                 entry["current_short_sha256"] = disk_sha[:8]
                                 entry["last_alerted_sha256"] = disk_sha
-                                entry["last_content"] = disk_text
+                                entry["last_content"] = self._clip_content(disk_text)
                     elif not fp.exists() and entry.get("last_action") != "delete":
                         # 文件在 Agent 外部被删除
                         if entry.get("status") != "Stale (Deleted externally)":
@@ -856,6 +907,18 @@ class ContextCompiler:
         r"\n*<working_memory>[\s\S]*?</working_memory>\s*$",
         re.IGNORECASE,
     )
+    ATTACHED_CONTEXT_BLOCK_REGEX = re.compile(
+        r"\n*<attached_context>[\s\S]*?</attached_context>\s*",
+        re.IGNORECASE,
+    )
+    _CLOSING_CONTEXT_TAG_REGEX = re.compile(
+        r"</(context_item|attached_context)>",
+        re.IGNORECASE,
+    )
+
+    MAX_ANCHOR_CACHE_ENTRIES = 128
+    MAX_ATTACHED_ITEM_BYTES = 24 * 1024
+    MAX_ATTACHED_TOTAL_BYTES = 64 * 1024
 
     def __init__(
         self,
@@ -863,9 +926,30 @@ class ContextCompiler:
     ) -> None:
         self.dirty_tracker = dirty_tracker or workspace_dirty_tracker
         # workspace_root -> (structure_signature, anchor_text)
-        self._workspace_anchor_cache: dict[str, tuple[str, str]] = {}
-        self.last_telemetry: Optional[ContextTelemetry] = None
-        self.last_telemetry_sse: Optional[str] = None
+        self._workspace_anchor_cache: OrderedDict[str, tuple[str, str]] = OrderedDict()
+        # 使用 ContextVar 实现并发协程级隔离，避免多会话并发编译时相互覆盖遥测数据
+        self._last_telemetry_var: ContextVar[Optional[ContextTelemetry]] = ContextVar(
+            f"genesis_last_telemetry_{id(self)}", default=None
+        )
+        self._last_telemetry_sse_var: ContextVar[Optional[str]] = ContextVar(
+            f"genesis_last_telemetry_sse_{id(self)}", default=None
+        )
+
+    @property
+    def last_telemetry(self) -> Optional[ContextTelemetry]:
+        return self._last_telemetry_var.get()
+
+    @last_telemetry.setter
+    def last_telemetry(self, value: Optional[ContextTelemetry]) -> None:
+        self._last_telemetry_var.set(value)
+
+    @property
+    def last_telemetry_sse(self) -> Optional[str]:
+        return self._last_telemetry_sse_var.get()
+
+    @last_telemetry_sse.setter
+    def last_telemetry_sse(self, value: Optional[str]) -> None:
+        self._last_telemetry_sse_var.set(value)
 
     def build_segment1_frozen_system(
         self,
@@ -941,8 +1025,10 @@ class ContextCompiler:
                         pass
 
             signature = "|".join(top_entries) + "||" + "|".join(rules_sig_parts)
-            cached = self._workspace_anchor_cache.get(str(root_path))
+            cache_key = str(root_path)
+            cached = self._workspace_anchor_cache.get(cache_key)
             if cached and cached[0] == signature:
+                self._workspace_anchor_cache.move_to_end(cache_key)
                 return {"role": "system", "content": cached[1]}
 
             tree_line = ", ".join(top_entries) if top_entries else "(empty)"
@@ -956,7 +1042,10 @@ class ContextCompiler:
                 lines.extend(rules_snippets)
             lines.append("</workspace_anchor>")
             anchor_text = "\n".join(lines)
-            self._workspace_anchor_cache[str(root_path)] = (signature, anchor_text)
+            self._workspace_anchor_cache[cache_key] = (signature, anchor_text)
+            self._workspace_anchor_cache.move_to_end(cache_key)
+            while len(self._workspace_anchor_cache) > self.MAX_ANCHOR_CACHE_ENTRIES:
+                self._workspace_anchor_cache.popitem(last=False)
             return {"role": "system", "content": anchor_text}
         except Exception as exc:
             logger.debug("构建工作区锚点降级: %s", exc)
@@ -1016,10 +1105,360 @@ class ContextCompiler:
 
     @classmethod
     def strip_working_memory(cls, content: Any) -> Any:
-        """剥离临时挂载在末尾消息上的 <working_memory> 块，防止进入下一轮历史污染 Prefix Cache"""
+        """剥离临时挂载在末尾消息上的 <working_memory> 块，绝不误删 <attached_context>"""
         if isinstance(content, str):
             return cls.WORKING_MEMORY_BLOCK_REGEX.sub("", content)
         return content
+
+    @classmethod
+    def strip_attached_context(cls, content: Any) -> Any:
+        """仅用于历史轮次消息：剥离历史残留的 <attached_context> 块，防止破坏 Prefix Cache"""
+        if isinstance(content, str):
+            return cls.ATTACHED_CONTEXT_BLOCK_REGEX.sub("", content)
+        return content
+
+    @staticmethod
+    def _escape_xml_attr(value: Any) -> str:
+        text = str(value or "").replace("\r", " ").replace("\n", " ")
+        return (
+            text.replace("&", "&amp;")
+            .replace('"', "&quot;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+        )
+
+    @classmethod
+    def _neutralize_context_tags(cls, text: str) -> str:
+        return cls._CLOSING_CONTEXT_TAG_REGEX.sub(r"&lt;/\1&gt;", text)
+
+    @staticmethod
+    def _clip_utf8_bytes(
+        text: str,
+        max_bytes: int,
+        suffix: str = "\n...[truncated]",
+    ) -> str:
+        if max_bytes <= 0:
+            return ""
+        raw = (text or "").encode("utf-8", errors="replace")
+        if len(raw) <= max_bytes:
+            return text
+        suffix_bytes = suffix.encode("utf-8", errors="replace")
+        if max_bytes <= len(suffix_bytes):
+            return raw[:max_bytes].decode("utf-8", errors="ignore")
+        keep = max_bytes - len(suffix_bytes)
+        return raw[:keep].decode("utf-8", errors="ignore") + suffix
+
+    @staticmethod
+    def _extract_context_item_fields(raw_item: Any) -> Optional[dict[str, Any]]:
+        if raw_item is None:
+            return None
+        if isinstance(raw_item, dict):
+            return {
+                "id": raw_item.get("id") or "",
+                "kind": raw_item.get("kind") or "",
+                "label": raw_item.get("label") or "",
+                "path": raw_item.get("path"),
+                "start_line": raw_item.get("start_line"),
+                "end_line": raw_item.get("end_line"),
+                "content": raw_item.get("content"),
+                "meta": raw_item.get("meta") if isinstance(raw_item.get("meta"), dict) else {},
+            }
+        return {
+            "id": getattr(raw_item, "id", "") or "",
+            "kind": getattr(raw_item, "kind", "") or "",
+            "label": getattr(raw_item, "label", "") or "",
+            "path": getattr(raw_item, "path", None),
+            "start_line": getattr(raw_item, "start_line", None),
+            "end_line": getattr(raw_item, "end_line", None),
+            "content": getattr(raw_item, "content", None),
+            "meta": getattr(raw_item, "meta", None)
+            if isinstance(getattr(raw_item, "meta", None), dict)
+            else {},
+        }
+
+    async def build_attached_context_block(
+        self,
+        attached_contexts: Optional[list[Any]],
+        workspace_root: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> str:
+        """解析并构建当前轮次单点 <attached_context>...</attached_context> 块（24KB/项，64KB 总上限）。"""
+        if not attached_contexts:
+            return ""
+
+        from core.env_sanitizer import build_sanitized_subprocess_env
+        from core.workspace_guard import is_forbidden_workspace_path
+        from services.workspace_tool_executor import WorkspaceToolExecutor
+
+        ws_str = str(workspace_root) if workspace_root else ""
+        is_bridge = ws_str.startswith("bridge://")
+        is_local_safe = bool(
+            ws_str and not is_bridge and not is_forbidden_workspace_path(ws_str)
+        )
+
+        rendered_items: list[str] = []
+        wrapper_overhead = len("<attached_context>\n\n</attached_context>".encode("utf-8"))
+        used_bytes = wrapper_overhead
+
+        for raw_item in attached_contexts:
+            item = self._extract_context_item_fields(raw_item)
+            if not item or not item["kind"]:
+                continue
+
+            kind = str(item["kind"])
+            label = str(item["label"] or item["path"] or kind)
+            path = str(item["path"]) if item["path"] else None
+            start_line = item["start_line"]
+            end_line = item["end_line"]
+            raw_content = item["content"]
+            meta = item["meta"] or {}
+
+            body = ""
+            if isinstance(raw_content, str) and raw_content != "":
+                body = raw_content
+            elif kind in ("skill", "mcp"):
+                meta_desc = meta.get("description") or meta.get("endpoint") or ""
+                body = f"Activated {kind}: {label}" + (
+                    f"\n{meta_desc}" if meta_desc else ""
+                )
+            elif kind == "terminal":
+                body = "(empty terminal output)"
+            elif is_bridge:
+                # 严禁将 bridge:// 传给 WorkspaceToolExecutor.resolve_safe_path
+                if kind == "file" and path:
+                    bridge_uid = ws_str[len("bridge://") :].split("::", 1)[0]
+                    fetched = None
+                    try:
+                        from services.bridge_manager import BridgeManager
+
+                        bridge = BridgeManager.get_instance()
+                        if bridge.is_connected(bridge_uid):
+                            rpc_res = await bridge.call_rpc(
+                                bridge_uid,
+                                "fs.readFile",
+                                {"path": path},
+                                timeout=8,
+                            )
+                            if rpc_res.get("success"):
+                                fetched = str(rpc_res.get("content") or "")
+                    except Exception:
+                        fetched = None
+
+                    if fetched is not None:
+                        if start_line:
+                            lines = fetched.splitlines()
+                            s_idx = max(0, int(start_line) - 1)
+                            e_idx = int(end_line) if end_line else s_idx + 400
+                            body = "\n".join(lines[s_idx:e_idx])
+                        else:
+                            body = "\n".join(fetched.splitlines()[:400])
+                    else:
+                        body = f"[Remote bridge file: {path} (content unavailable)]"
+                else:
+                    body = f"[Remote bridge {kind}: {path or label}]"
+            elif is_local_safe:
+                if kind == "file" and path:
+                    try:
+                        target = WorkspaceToolExecutor.resolve_safe_path(ws_str, path)
+                        if target.exists() and target.is_file():
+                            file_text = target.read_text(
+                                encoding="utf-8", errors="replace"
+                            )
+                            all_lines = file_text.replace("\r\n", "\n").splitlines()
+                            if start_line:
+                                s_idx = max(0, int(start_line) - 1)
+                                e_idx = (
+                                    int(end_line)
+                                    if end_line
+                                    else min(len(all_lines), s_idx + 400)
+                                )
+                                body = "\n".join(all_lines[s_idx:e_idx])
+                            else:
+                                body = "\n".join(all_lines[:400])
+                        else:
+                            body = f"[File not found: {path}]"
+                    except PermissionError as exc:
+                        body = f"[Access denied: {exc}]"
+                    except Exception as exc:
+                        body = f"[Failed reading {path}: {exc}]"
+                elif kind == "folder":
+                    try:
+                        target_dir = WorkspaceToolExecutor.resolve_safe_path(
+                            ws_str, path or "."
+                        )
+                        root_resolved = Path(ws_str).resolve()
+                        if target_dir.exists() and target_dir.is_dir():
+                            entries: list[str] = []
+                            for root_p, dirs, files in os.walk(
+                                str(target_dir), followlinks=False
+                            ):
+                                curr_p = Path(root_p)
+                                dirs[:] = [
+                                    d
+                                    for d in sorted(dirs, key=str.lower)
+                                    if d not in WorkspaceToolExecutor.EXCLUDED_SEARCH_DIRS
+                                    and (
+                                        (curr_p / d).resolve() == root_resolved
+                                        or (curr_p / d).resolve().is_relative_to(root_resolved)
+                                    )
+                                ]
+                                for d in dirs:
+                                    dp = curr_p / d
+                                    rel = os.path.relpath(dp, target_dir).replace(
+                                        os.sep, "/"
+                                    )
+                                    entries.append(f"{rel}/")
+                                    if len(entries) >= 100:
+                                        break
+                                if len(entries) >= 100:
+                                    break
+                                for f in sorted(files, key=str.lower):
+                                    if f == ".DS_Store":
+                                        continue
+                                    fp = curr_p / f
+                                    try:
+                                        rfp = fp.resolve()
+                                        if not (
+                                            rfp == root_resolved
+                                            or rfp.is_relative_to(root_resolved)
+                                        ):
+                                            continue
+                                    except OSError:
+                                        continue
+                                    rel = os.path.relpath(fp, target_dir).replace(
+                                        os.sep, "/"
+                                    )
+                                    entries.append(rel)
+                                    if len(entries) >= 100:
+                                        break
+                                if len(entries) >= 100:
+                                    break
+                            body = "\n".join(entries) if entries else "(empty folder)"
+                        else:
+                            body = f"[Folder not found: {path or '.'}]"
+                    except PermissionError as exc:
+                        body = f"[Access denied: {exc}]"
+                    except Exception as exc:
+                        body = f"[Failed listing {path or '.'}: {exc}]"
+                elif kind == "git-diff":
+                    def _read_git_diff() -> str:
+                        env = build_sanitized_subprocess_env(ensure_standard_paths=True)
+                        inside = subprocess.run(
+                            ["git", "rev-parse", "--is-inside-work-tree"],
+                            cwd=ws_str,
+                            env=env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            timeout=5,
+                            check=False,
+                        )
+                        if inside.returncode != 0 or inside.stdout.strip().lower() != "true":
+                            return "(not a git repository)"
+                        head_ok = (
+                            subprocess.run(
+                                ["git", "rev-parse", "--verify", "HEAD"],
+                                cwd=ws_str,
+                                env=env,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                timeout=5,
+                                check=False,
+                            ).returncode
+                            == 0
+                        )
+                        if head_ok:
+                            res = subprocess.run(
+                                ["git", "diff", "HEAD"],
+                                cwd=ws_str,
+                                env=env,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                timeout=5,
+                                check=False,
+                            )
+                            return res.stdout or "(no uncommitted diff)"
+                        res_staged = subprocess.run(
+                            ["git", "diff", "--cached"],
+                            cwd=ws_str,
+                            env=env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=5,
+                            check=False,
+                        )
+                        res_unstaged = subprocess.run(
+                            ["git", "diff"],
+                            cwd=ws_str,
+                            env=env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=5,
+                            check=False,
+                        )
+                        combined = "\n".join(
+                            p for p in (res_staged.stdout, res_unstaged.stdout) if p
+                        )
+                        return combined or "(no uncommitted diff)"
+
+                    try:
+                        body = await asyncio.to_thread(_read_git_diff)
+                    except Exception as exc:
+                        body = f"[Failed collecting git diff: {exc}]"
+                else:
+                    body = f"[Context {kind}: {path or label}]"
+            else:
+                body = f"[Context {kind}: {path or label}]"
+
+            safe_body = self._neutralize_context_tags(body)
+            safe_body = self._clip_utf8_bytes(safe_body, self.MAX_ATTACHED_ITEM_BYTES)
+
+            attrs = [f'kind="{self._escape_xml_attr(kind)}"']
+            if path:
+                attrs.append(f'path="{self._escape_xml_attr(path)}"')
+            elif kind in ("skill", "mcp"):
+                attrs.append(f'name="{self._escape_xml_attr(label)}"')
+
+            if start_line is not None and end_line is not None:
+                attrs.append(f'lines="{int(start_line)}-{int(end_line)}"')
+            elif start_line is not None:
+                attrs.append(f'lines="{int(start_line)}"')
+            elif kind == "terminal" and meta.get("lines"):
+                attrs.append(f'lines="{self._escape_xml_attr(meta["lines"])}"')
+
+            open_tag = f"<context_item {' '.join(attrs)}>"
+            close_tag = "</context_item>"
+            item_block = f"{open_tag}\n{safe_body}\n{close_tag}"
+            item_bytes = len(item_block.encode("utf-8")) + 1
+
+            if used_bytes + item_bytes > self.MAX_ATTACHED_TOTAL_BYTES:
+                remaining_bytes = self.MAX_ATTACHED_TOTAL_BYTES - used_bytes
+                shell_bytes = len(f"{open_tag}\n\n{close_tag}".encode("utf-8")) + 64
+                if remaining_bytes > shell_bytes:
+                    clipped_body = self._clip_utf8_bytes(
+                        safe_body,
+                        remaining_bytes - shell_bytes,
+                        suffix="\n...[truncated at 64KB total context limit]",
+                    )
+                    item_block = f"{open_tag}\n{clipped_body}\n{close_tag}"
+                    rendered_items.append(item_block)
+                break
+
+            rendered_items.append(item_block)
+            used_bytes += item_bytes
+
+        if not rendered_items:
+            return ""
+        return "<attached_context>\n" + "\n".join(rendered_items) + "\n</attached_context>"
 
     def attach_working_memory_to_messages(
         self,
@@ -1082,6 +1521,54 @@ class ContextCompiler:
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _truncate_json_value(value: Any, key_hint: str = "", depth: int = 0) -> tuple[Any, bool]:
+        """递归裁剪 JSON 中任意键下的超长字符串与超长列表，防止非白名单键绕过截断"""
+        if depth > 4:
+            return value, False
+        if isinstance(value, str):
+            if len(value) > 3500:
+                label = key_hint or "value"
+                return (
+                    value[:2000]
+                    + f"\n... [字段 {label} 输出过长已保护性截断，原长 {len(value)} 字符] ...\n"
+                    + value[-1200:],
+                    True,
+                )
+            return value, False
+        if isinstance(value, list):
+            changed = False
+            items = value
+            if len(items) > 50:
+                omitted = len(items) - 45
+                items = (
+                    items[:35]
+                    + [f"... [列表 {key_hint or 'items'} 已截断，省略 {omitted} 项] ..."]
+                    + items[-10:]
+                )
+                changed = True
+            out_list = []
+            for item in items:
+                clipped, item_changed = ContextCompiler._truncate_json_value(
+                    item, key_hint=key_hint, depth=depth + 1
+                )
+                if item_changed:
+                    changed = True
+                out_list.append(clipped)
+            return out_list, changed
+        if isinstance(value, dict):
+            changed = False
+            out_dict: dict[str, Any] = {}
+            for k, v in value.items():
+                clipped, v_changed = ContextCompiler._truncate_json_value(
+                    v, key_hint=str(k), depth=depth + 1
+                )
+                if v_changed:
+                    changed = True
+                out_dict[k] = clipped
+            return out_dict, changed
+        return value, False
+
+    @staticmethod
     def gate_tool_output(content: Any) -> str:
         """L1 输出守门员：单次工具返回结果超过 15,000 字符或 500 行时进行保护性截断"""
         if content is None:
@@ -1102,25 +1589,17 @@ class ContextCompiler:
             ):
                 try:
                     data = json.loads(stripped)
-                    if isinstance(data, dict):
-                        for k in [
-                            "stdout",
-                            "diff",
-                            "unified_diff",
-                            "original_content",
-                            "modified_content",
-                            "content",
-                            "logs",
-                            "recent_logs",
-                        ]:
-                            if k in data and isinstance(data[k], str) and len(data[k]) > 4000:
-                                data[k] = (
-                                    data[k][:2500]
-                                    + f"\n... [字段 {k} 输出过长已保护性截断] ...\n"
-                                    + data[k][-1500:]
-                                )
-                        data["_truncated"] = True
-                        return json.dumps(data, ensure_ascii=False)
+                    if isinstance(data, (dict, list)):
+                        clipped, _ = ContextCompiler._truncate_json_value(data)
+                        if isinstance(clipped, dict):
+                            clipped["_truncated"] = True
+                        serialized = json.dumps(clipped, ensure_ascii=False)
+                        if len(serialized) <= 15000:
+                            return serialized
+                        # 即使裁剪每个字段后整体仍超过 15000 字符，继续执行总长兜底截断
+                        half = 7200
+                        placeholder = '<truncated lines="0">[JSON 输出总长超限已保护性截断]</truncated>'
+                        return f"{serialized[:half]}\n{placeholder}\n{serialized[-half:]}"
                 except Exception:
                     pass
 
@@ -1141,7 +1620,7 @@ class ContextCompiler:
         role = msg.get("role")
         raw_content = msg.get("content") or ""
         content = (
-            cls.strip_working_memory(raw_content)
+            cls.strip_attached_context(cls.strip_working_memory(raw_content))
             if role == "user" and isinstance(raw_content, str)
             else raw_content
         )
@@ -1579,7 +2058,7 @@ class ContextCompiler:
 
         return self.extract_fallback_summary(pruned_turns, session_id=session_id)
 
-    async def compile(
+    async def compile_with_telemetry(
         self,
         user_id: str,
         session_id: Any,
@@ -1589,6 +2068,7 @@ class ContextCompiler:
         system_prompt: Optional[str] = None,
         model: Optional[str] = None,
         has_tools: bool = False,
+        tools: Optional[list[dict[str, Any]]] = None,
         context_window: int = 1048576,
         workspace_root: Optional[str] = None,
         mode: Union[AgentRunMode, str] = AgentRunMode.ACT,
@@ -1597,8 +2077,9 @@ class ContextCompiler:
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
         provider: Optional[str] = None,
-    ) -> list[dict[str, Any]]:
-        """执行三段式 Prefix-Cache 上下文编译，产出标准消息数组并推送 CONTEXT_TELEMETRY 遥测"""
+        attached_contexts: Optional[list[Any]] = None,
+    ) -> tuple[list[dict[str, Any]], ContextTelemetry, Optional[str]]:
+        """执行三段式 Prefix-Cache 上下文编译，显式返回 (messages, telemetry, telemetry_sse)，彻底消除并发串台"""
         sid_str = str(session_id or "default")
         target_model = model or "gpt-4o"
 
@@ -1619,6 +2100,18 @@ class ContextCompiler:
         )
         wm_tokens = TokenMeter.count_tokens(wm_block, model=target_model) if wm_block else 0
 
+        # 1.1 编译当轮 <attached_context>（仅挂在当轮 User Message 末尾、<working_memory> 之前）
+        attached_block = await self.build_attached_context_block(
+            attached_contexts=attached_contexts,
+            workspace_root=workspace_root,
+            user_id=user_id,
+        )
+        attached_context_tokens = (
+            TokenMeter.count_tokens(attached_block, model=target_model)
+            if attached_block
+            else 0
+        )
+
         # 2. 构建 Segment 1 (Frozen Static Prefix) 与 Segment 2 (Semi-Static Workspace Anchor)
         prefix_messages: list[dict[str, Any]] = []
         if system_prompt:
@@ -1627,7 +2120,7 @@ class ContextCompiler:
                 seg2 = self.build_segment2_workspace_anchor(workspace_root)
                 if seg2:
                     prefix_messages.append(seg2)
-        elif has_tools or workspace_root:
+        elif has_tools or bool(tools) or workspace_root:
             prefix_messages.append(self.build_segment1_frozen_system())
             seg2 = self.build_segment2_workspace_anchor(workspace_root or ".")
             if seg2:
@@ -1638,12 +2131,25 @@ class ContextCompiler:
             if prefix_messages
             else 0
         )
+        tools_tokens = (
+            TokenMeter.count_tokens(tools, model=target_model)
+            if tools
+            else 0
+        )
 
-        # 3. 计算历史预算并加载数据库消息
+        # 3. 计算历史预算并加载数据库消息（计入 tools 与 attached_context 开销）
         max_context_budget = int(context_window * 0.8)
         new_prompt_tokens = TokenMeter.count_tokens(new_prompt, model=target_model)
         reserved_sys = frozen_prefix_tokens if prefix_messages else 200
-        current_budget = max_context_budget - new_prompt_tokens - reserved_sys - wm_tokens
+        current_budget = max(
+            0,
+            max_context_budget
+            - new_prompt_tokens
+            - attached_context_tokens
+            - reserved_sys
+            - wm_tokens
+            - tools_tokens,
+        )
 
         db_messages: list[dict[str, Any]] = []
         if message_repo is not None:
@@ -1659,7 +2165,9 @@ class ContextCompiler:
         if (
             db_messages
             and db_messages[-1].get("role") == "user"
-            and self.strip_working_memory(db_messages[-1].get("content") or "")
+            and self.strip_attached_context(
+                self.strip_working_memory(db_messages[-1].get("content") or "")
+            )
             == new_prompt
         ):
             db_messages = db_messages[:-1]
@@ -1733,19 +2241,26 @@ class ContextCompiler:
                 else:
                     selected_turns.append(compact_turn)
 
-        # 6. 展平 Segment 1 + Segment 2 + Segment 3 (History + 末尾单点 <working_memory>)
+        # 6. 展平 Segment 1 + Segment 2 + Segment 3 (History + 当轮 User + <attached_context> + <working_memory>)
         formatted_messages: list[dict[str, Any]] = list(prefix_messages)
         history_messages: list[dict[str, Any]] = []
         for turn in selected_turns:
             for m in turn.messages:
                 m_clean = dict(m)
                 if m_clean.get("role") == "user" and isinstance(m_clean.get("content"), str):
-                    m_clean["content"] = self.strip_working_memory(m_clean["content"])
+                    m_clean["content"] = self.strip_attached_context(
+                        self.strip_working_memory(m_clean["content"])
+                    )
                 history_messages.append(m_clean)
                 formatted_messages.append(m_clean)
 
         # 若历史末尾最后一条恰好是 assistant，直接追加当前 user 消息；若历史末尾是同 role 的 user（极少见异常恢复场景），保持当前 user 消息在末尾
-        tail_user_content = f"{new_prompt}\n\n{wm_block}" if wm_block else new_prompt
+        tail_parts = [new_prompt]
+        if attached_block:
+            tail_parts.append(attached_block)
+        if wm_block:
+            tail_parts.append(wm_block)
+        tail_user_content = "\n\n".join(tail_parts)
         formatted_messages.append({"role": "user", "content": tail_user_content})
 
         history_tokens = (
@@ -1754,14 +2269,19 @@ class ContextCompiler:
             else 0
         )
         total_tokens = (
-            frozen_prefix_tokens + history_tokens + new_prompt_tokens + wm_tokens
+            frozen_prefix_tokens
+            + tools_tokens
+            + history_tokens
+            + new_prompt_tokens
+            + attached_context_tokens
+            + wm_tokens
         )
-        cacheable_tokens = frozen_prefix_tokens + history_tokens
+        cacheable_tokens = frozen_prefix_tokens + tools_tokens + history_tokens
         hit_ratio = cacheable_tokens / max(1, total_tokens)
 
         telemetry = ContextTelemetry(
             session_id=sid_str,
-            frozen_prefix_tokens=frozen_prefix_tokens,
+            frozen_prefix_tokens=frozen_prefix_tokens + tools_tokens,
             history_tokens=history_tokens,
             working_memory_tokens=wm_tokens,
             total_tokens=total_tokens,
@@ -1769,19 +2289,171 @@ class ContextCompiler:
             dirty_files=dirty_files,
             estimated_cache_hit_ratio=hit_ratio,
             prefix_cache_stable=True,
+            attached_context_tokens=attached_context_tokens,
         )
         self.last_telemetry = telemetry
 
+        telemetry_sse: Optional[str] = None
         if emitter is not None:
-            self.last_telemetry_sse = emitter.emit_sse(
+            telemetry_sse = emitter.emit_sse(
                 SSEEventName.CONTEXT_TELEMETRY.value,
                 telemetry.to_dict(),
                 channel=StreamChannel.CONTEXT_TELEMETRY,
             )
-        else:
-            self.last_telemetry_sse = None
+        self.last_telemetry_sse = telemetry_sse
 
+        return formatted_messages, telemetry, telemetry_sse
+
+    async def compile(
+        self,
+        user_id: str,
+        session_id: Any,
+        new_prompt: str,
+        message_repo: Optional[Any] = None,
+        parent_id: Optional[Any] = None,
+        system_prompt: Optional[str] = None,
+        model: Optional[str] = None,
+        has_tools: bool = False,
+        tools: Optional[list[dict[str, Any]]] = None,
+        context_window: int = 1048576,
+        workspace_root: Optional[str] = None,
+        mode: Union[AgentRunMode, str] = AgentRunMode.ACT,
+        fold_after_turns: int = 4,
+        emitter: Optional[EnvelopeEmitter] = None,
+        api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
+        provider: Optional[str] = None,
+        attached_contexts: Optional[list[Any]] = None,
+    ) -> list[dict[str, Any]]:
+        """执行三段式 Prefix-Cache 上下文编译，产出标准消息数组并写入协程隔离遥测"""
+        formatted_messages, _, _ = await self.compile_with_telemetry(
+            user_id=user_id,
+            session_id=session_id,
+            new_prompt=new_prompt,
+            message_repo=message_repo,
+            parent_id=parent_id,
+            system_prompt=system_prompt,
+            model=model,
+            has_tools=has_tools,
+            tools=tools,
+            context_window=context_window,
+            workspace_root=workspace_root,
+            mode=mode,
+            fold_after_turns=fold_after_turns,
+            emitter=emitter,
+            api_key=api_key,
+            base_url=base_url,
+            provider=provider,
+            attached_contexts=attached_contexts,
+        )
         return formatted_messages
+
+    def enforce_step_token_budget(
+        self,
+        messages: list[dict[str, Any]],
+        tools: Optional[list[dict[str, Any]]] = None,
+        model: Optional[str] = None,
+        context_window: int = 1048576,
+        reserve_ratio: float = 0.80,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """ReAct 循环步级动态 Token 预算守卫：防止多步工具结果累积撑爆模型上下文窗口。
+
+        返回 (压缩后的消息列表, 被折叠/裁剪的条目数)。
+        """
+        if not messages or context_window <= 0:
+            return messages, 0
+
+        target_model = model or "gpt-4o"
+        budget = max(1024, int(context_window * reserve_ratio))
+        tools_tokens = TokenMeter.count_tokens(tools, model=target_model) if tools else 0
+        msg_tokens = TokenMeter.count_tokens(messages, model=target_model)
+        if msg_tokens + tools_tokens <= budget:
+            return messages, 0
+
+        # 拆出前缀 system 消息与非 system 对话体，保持静态 system 前缀不变
+        prefix_count = 0
+        while prefix_count < len(messages) and messages[prefix_count].get("role") == "system":
+            prefix_count += 1
+
+        prefix = messages[:prefix_count]
+        body = [dict(m) for m in messages[prefix_count:]]
+        if len(body) <= 4:
+            return messages, 0
+
+        compacted_count = 0
+        keep_tail = min(6, len(body))
+        compressible_end = max(0, len(body) - keep_tail)
+
+        # 阶段 1：从旧到新将早期 role=="tool" 的大输出折叠为精简存根
+        for idx in range(compressible_end):
+            m = body[idx]
+            if m.get("role") == "tool":
+                content = m.get("content") or ""
+                content_str = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+                if len(content_str) > 600:
+                    preview = content_str[:220].replace("\n", " ")
+                    m["content"] = (
+                        f"[Step-Budget Compacted Tool Output: original {len(content_str)} chars; "
+                        f"head='{preview}...' — re-read if needed]"
+                    )
+                    compacted_count += 1
+                    if TokenMeter.count_tokens(prefix + body, model=target_model) + tools_tokens <= budget:
+                        return prefix + body, compacted_count
+
+        # 阶段 2：折叠早期 assistant.tool_calls 中超大的 write_file/edit_file 参数正文
+        for idx in range(compressible_end):
+            m = body[idx]
+            if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
+                new_tcs = []
+                modified = False
+                for tc in m["tool_calls"]:
+                    tc_copy = dict(tc)
+                    fn = dict(tc_copy.get("function") or {})
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, str) and len(raw_args) > 1000:
+                        path_hint = ""
+                        try:
+                            parsed = json.loads(raw_args)
+                            if isinstance(parsed, dict) and parsed.get("path"):
+                                path_hint = str(parsed["path"])
+                        except Exception:
+                            pass
+                        fn["arguments"] = json.dumps(
+                            {
+                                "path": path_hint,
+                                "_compacted_args": f"omitted {len(raw_args)} chars to fit token budget",
+                            },
+                            ensure_ascii=False,
+                        )
+                        tc_copy["function"] = fn
+                        modified = True
+                    new_tcs.append(tc_copy)
+                if modified:
+                    m["tool_calls"] = new_tcs
+                    compacted_count += 1
+                    if TokenMeter.count_tokens(prefix + body, model=target_model) + tools_tokens <= budget:
+                        return prefix + body, compacted_count
+
+        # 阶段 3：若仍超预算，按原子轮次裁剪最早的中间轮次（保留首条 user 目标 + 最近轮次，绝不拆散 tool_calls/tool 配对）
+        if TokenMeter.count_tokens(prefix + body, model=target_model) + tools_tokens > budget:
+            turns = self.build_atomic_turns(body)
+            if len(turns) > 2:
+                sys_tokens = TokenMeter.count_tokens(prefix, model=target_model) if prefix else 0
+                remaining_budget = max(512, budget - sys_tokens - tools_tokens)
+                selected_turns, pruned_turns = self.apply_budget_pruning(
+                    turns,
+                    budget=remaining_budget,
+                    return_pruned=True,
+                    model=target_model,
+                )
+                if pruned_turns:
+                    compacted_count += len(pruned_turns)
+                    rebuilt: list[dict[str, Any]] = list(prefix)
+                    for t in selected_turns:
+                        rebuilt.extend(t.messages)
+                    return rebuilt, compacted_count
+
+        return prefix + body, compacted_count
 
 
 # 全局上下文编译器单例

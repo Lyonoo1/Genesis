@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { Terminal } from "@xterm/xterm";
 import type { FitAddon } from "@xterm/addon-fit";
 import { getTerminalWsUrl } from "@/lib/api/terminal";
@@ -24,6 +24,8 @@ export function XtermCanvas({
   const termRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const manualReconnectRef = useRef<(() => void) | null>(null);
+  const [reconnectExhausted, setReconnectExhausted] = useState(false);
 
   // 使用 ref 保存回调引用，绝对避免将它们作为 useEffect 依赖项引起销毁与重建的死循环
   const onStatusChangeRef = useRef(onStatusChange);
@@ -89,8 +91,15 @@ export function XtermCanvas({
       const fitAddon = new XFitAddon();
       term.loadAddon(fitAddon);
 
-      // 自定义按键分流：放行终端切换快捷键与选区文本复制
+      // 自定义按键分流：放行全局命令面板 (⌘K / ⌘P)、终端切换快捷键与选区文本复制
       term.attachCustomKeyEventHandler((e) => {
+        const keyLower = e.key.toLowerCase();
+        if (
+          (e.metaKey || e.ctrlKey) &&
+          (keyLower === "k" || keyLower === "p")
+        ) {
+          return false;
+        }
         if (
           (e.metaKey || e.ctrlKey) &&
           (e.key === "`" || e.code === "Backquote")
@@ -129,6 +138,7 @@ export function XtermCanvas({
 
       let reconnectAttempts = 0;
       let childExited = false;
+      let authRejected = false;
 
       function connectWs() {
         if (isDisposed) return;
@@ -137,12 +147,26 @@ export function XtermCanvas({
         const rows = term.rows || 24;
         const cols = term.cols || 80;
 
+        const token =
+          typeof window !== "undefined"
+            ? localStorage.getItem("genesis_auth_token") || ""
+            : "";
+
         const ws = new WebSocket(`${wsUrl}?rows=${rows}&cols=${cols}`);
         wsRef.current = ws;
 
         ws.onopen = () => {
           if (isDisposed) return;
           reconnectAttempts = 0;
+          setReconnectExhausted(false);
+
+          // 首帧发送 JWT 认证凭证（不通过 URL Query 暴露 Token）
+          if (token) {
+            try {
+              ws.send(JSON.stringify({ type: "auth", token }));
+            } catch {}
+          }
+
           onStatusChangeRef.current?.("connected");
 
           // 连接建立后同步一次最新尺寸
@@ -179,24 +203,39 @@ export function XtermCanvas({
                 `\r\n\x1b[33m[子进程已退出，退出码: ${msg.code}]\x1b[0m\r\n`
               );
               onStatusChangeRef.current?.("disconnected");
+              setReconnectExhausted(true);
             }
           } catch {
             term.write(event.data);
           }
         };
 
-        ws.onclose = () => {
+        ws.onclose = (event) => {
           if (isDisposed) return;
           if (pingTimer) clearInterval(pingTimer);
           onStatusChangeRef.current?.("disconnected");
 
-          // 若非子进程正常退出且未超过重试上限，尝试自动指数退避重连
-          if (!childExited && reconnectAttempts < 5) {
+          if (event.code === 1008) {
+            authRejected = true;
+            setReconnectExhausted(true);
+            term.writeln(
+              "\r\n\x1b[31m[终端鉴权被拒绝 (1008)，请重新登录后重试]\x1b[0m\r\n"
+            );
+            return;
+          }
+
+          // 若非子进程正常退出且未被鉴权拒绝，尝试自动指数退避重连
+          if (!childExited && !authRejected && reconnectAttempts < 5) {
             const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), 8000);
             reconnectAttempts += 1;
             reconnectTimer = setTimeout(() => {
               if (!isDisposed) connectWs();
             }, delay);
+          } else if (!childExited) {
+            setReconnectExhausted(true);
+            term.writeln(
+              "\r\n\x1b[33m[终端自动重连已达上限，请点击右上角「重新连接」手动恢复]\x1b[0m\r\n"
+            );
           }
         };
 
@@ -205,6 +244,24 @@ export function XtermCanvas({
           onStatusChangeRef.current?.("disconnected");
         };
       }
+
+      manualReconnectRef.current = () => {
+        if (isDisposed) return;
+        reconnectAttempts = 0;
+        childExited = false;
+        authRejected = false;
+        setReconnectExhausted(false);
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          try {
+            wsRef.current.close();
+          } catch {}
+        }
+        connectWs();
+      };
 
       connectWs();
 
@@ -233,6 +290,7 @@ export function XtermCanvas({
 
     return () => {
       isDisposed = true;
+      manualReconnectRef.current = null;
       if (pingTimer) clearInterval(pingTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (resizeObserver) resizeObserver.disconnect();
@@ -282,10 +340,23 @@ export function XtermCanvas({
   }, [isVisible]);
 
   return (
-    <div
-      ref={containerRef}
-      className="w-full h-full p-2 bg-[#121214] overflow-hidden select-text"
-      style={{ minHeight: "100px" }}
-    />
+    <div className="relative w-full h-full bg-[#121214] overflow-hidden" style={{ minHeight: "100px" }}>
+      {reconnectExhausted && (
+        <div className="absolute top-2 right-3 z-20 flex items-center gap-2 rounded-md border border-amber-500/40 bg-[#1c1c20]/95 px-2.5 py-1 text-xs text-amber-200 shadow">
+          <span>终端连接已断开</span>
+          <button
+            type="button"
+            onClick={() => manualReconnectRef.current?.()}
+            className="rounded bg-amber-500/20 px-2 py-0.5 font-medium text-amber-100 hover:bg-amber-500/35 transition-colors cursor-pointer"
+          >
+            重新连接
+          </button>
+        </div>
+      )}
+      <div
+        ref={containerRef}
+        className="w-full h-full p-2 bg-[#121214] overflow-hidden select-text"
+      />
+    </div>
   );
 }

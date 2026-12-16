@@ -2,6 +2,7 @@
 
 import React, { useEffect } from "react";
 import { ChevronDown, Loader2, Square } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useProcessStore } from "@/stores/useProcessStore";
 
 interface RunningTasksBannerProps {
@@ -16,7 +17,16 @@ export function RunningTasksBanner({ sessionId }: RunningTasksBannerProps) {
     toggleExpanded,
     fetchProcesses,
     stopProcess,
-  } = useProcessStore();
+  } = useProcessStore(
+    useShallow((s) => ({
+      runningProcesses: s.runningProcesses,
+      isExpanded: s.isExpanded,
+      stoppingPids: s.stoppingPids,
+      toggleExpanded: s.toggleExpanded,
+      fetchProcesses: s.fetchProcesses,
+      stopProcess: s.stopProcess,
+    }))
+  );
 
   // 1. 会话初载或切换时拉取该会话后台服务
   useEffect(() => {

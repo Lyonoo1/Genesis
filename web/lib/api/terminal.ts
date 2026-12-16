@@ -1,4 +1,5 @@
 import { apiFetch } from "./client";
+import { getBasePath } from "@/lib/env";
 
 export interface TerminalSessionItem {
   id: string;
@@ -15,6 +16,25 @@ export interface TerminalCreatePayload {
   cwd?: string;
   rows?: number;
   cols?: number;
+}
+
+export interface TerminalHistoryResponse {
+  success: boolean;
+  session_id: string;
+  lines: string[];
+  text: string;
+  total_lines: number;
+}
+
+export async function fetchTerminalHistoryApi(
+  sessionId: string,
+  lines: number = 80
+): Promise<TerminalHistoryResponse> {
+  const safeLines = Math.max(1, Math.min(lines, 500));
+  return apiFetch<TerminalHistoryResponse>(
+    `/api/terminal/sessions/${encodeURIComponent(sessionId)}/history?lines=${safeLines}`,
+    { method: "GET" }
+  );
 }
 
 export async function listTerminalSessions(): Promise<TerminalSessionItem[]> {
@@ -56,11 +76,7 @@ export async function restartTerminalSession(
 
 export function getTerminalWsUrl(sessionId: string): string {
   const envUrl = process.env.NEXT_PUBLIC_API_BASE_URL;
-  const rawBasePath =
-    process.env.NEXT_PUBLIC_BASE_PATH !== undefined
-      ? process.env.NEXT_PUBLIC_BASE_PATH
-      : "/genesis";
-  const basePath = rawBasePath.replace(/\/+$/, "");
+  const basePath = getBasePath();
   let base = envUrl !== undefined && envUrl !== "" ? envUrl : basePath;
 
   if (typeof window !== "undefined") {

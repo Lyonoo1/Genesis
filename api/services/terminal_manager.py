@@ -102,13 +102,15 @@ class TerminalSession:
         cwd: Optional[str] = None,
         rows: int = 24,
         cols: int = 80,
+        owner_user_id: Optional[str] = None,
     ):
         self.id = session_id
+        self.owner_user_id = str(owner_user_id) if owner_user_id else None
         self.title = title or f"Terminal {session_id[:6]}"
         self.cwd = (
             os.path.abspath(cwd)
             if (cwd and os.path.isdir(cwd) and not is_forbidden_workspace_path(cwd))
-            else get_default_workspace()
+            else get_default_workspace(user_id=self.owner_user_id)
         )
         self.rows = max(1, min(rows, 1000))
         self.cols = max(1, min(cols, 1000))
@@ -188,34 +190,23 @@ class TerminalSession:
                 except Exception:
                     pass
 
-                # 6. 配置环境变量
-                env = os.environ.copy()
-                env["TERM"] = "xterm-256color"
-                env["COLORTERM"] = "truecolor"
-                env["LANG"] = "en_US.UTF-8"
-                env["LC_ALL"] = "en_US.UTF-8"
-                env["TERM_PROGRAM"] = "Genesis"
-                env["PWD"] = target_dir
+                # 6. 配置脱敏白名单环境变量（严禁透传服务端密钥）
+                from core.env_sanitizer import build_sanitized_subprocess_env
 
-                # 确保标准开发者路径 (Node, Homebrew, Git, pnpm) 注入
-                existing_path = env.get("PATH", "")
-                standard_paths = [
-                    "/opt/homebrew/bin",
-                    "/opt/homebrew/sbin",
-                    "/usr/local/bin",
-                    "/usr/bin",
-                    "/bin",
-                    "/usr/sbin",
-                    "/sbin",
-                ]
-                path_parts = existing_path.split(":") if existing_path else []
-                for p in standard_paths:
-                    if p not in path_parts and os.path.isdir(p):
-                        path_parts.append(p)
-                env["PATH"] = ":".join(path_parts)
+                env = build_sanitized_subprocess_env(
+                    ensure_standard_paths=True,
+                    extra={
+                        "TERM": "xterm-256color",
+                        "COLORTERM": "truecolor",
+                        "LANG": "en_US.UTF-8",
+                        "LC_ALL": "en_US.UTF-8",
+                        "TERM_PROGRAM": "Genesis",
+                        "PWD": target_dir,
+                    },
+                )
 
                 # 7. 选择可用 Shell (优先用户的 $SHELL，其次 zsh，bash，最后 sh)
-                shell = os.environ.get("SHELL")
+                shell = env.get("SHELL") or os.environ.get("SHELL")
                 if not shell or not os.path.exists(shell):
                     for candidate in ["/bin/zsh", "/bin/bash", "/bin/sh"]:
                         if os.path.exists(candidate):
@@ -295,15 +286,20 @@ class TerminalSession:
             return
 
         target_dir = self.cwd if (self.cwd and os.path.isdir(self.cwd)) else os.getcwd()
-        env = os.environ.copy()
-        env["TERM"] = "xterm-256color"
-        env["COLORTERM"] = "truecolor"
-        env["LANG"] = "en_US.UTF-8"
-        env["LC_ALL"] = "en_US.UTF-8"
-        env["TERM_PROGRAM"] = "Genesis"
-        env["PWD"] = target_dir
+        from core.env_sanitizer import build_sanitized_subprocess_env
 
-        shell = os.environ.get("COMSPEC", "powershell.exe")
+        env = build_sanitized_subprocess_env(
+            extra={
+                "TERM": "xterm-256color",
+                "COLORTERM": "truecolor",
+                "LANG": "en_US.UTF-8",
+                "LC_ALL": "en_US.UTF-8",
+                "TERM_PROGRAM": "Genesis",
+                "PWD": target_dir,
+            }
+        )
+
+        shell = env.get("COMSPEC") or os.environ.get("COMSPEC", "powershell.exe")
         try:
             self.pty_proc = PtyProcess.spawn(
                 argv=[shell],
@@ -463,17 +459,62 @@ class TerminalSession:
             if isinstance(data, str):
                 data = data.encode("utf-8")
             offset = 0
+            retry_count = 0
             while offset < len(data):
                 try:
                     n = os.write(self.master_fd, data[offset:])
                     offset += n
+                    retry_count = 0
                 except (BlockingIOError, InterruptedError):
-                    # PTY 写入缓冲区已满，使用 select 等待最多 0.2 秒
-                    r, w, _ = select.select([], [self.master_fd], [], 0.2)
-                    if not w:
+                    retry_count += 1
+                    # 检测是否位于运行中的事件循环，绝不在主事件循环线程内调用阻塞 select.select
+                    in_event_loop = False
+                    try:
+                        asyncio.get_running_loop()
+                        in_event_loop = True
+                    except RuntimeError:
+                        in_event_loop = False
+                    if in_event_loop:
+                        # 事件循环线程内使用 add_writer 异步续写剩余缓冲
+                        remaining = bytes(data[offset:])
+                        loop = asyncio.get_running_loop()
+                        fd = self.master_fd
+
+                        def _flush_pending(buf_holder: list[bytes] = [remaining]) -> None:
+                            if self.master_fd != fd or not buf_holder[0]:
+                                try:
+                                    loop.remove_writer(fd)
+                                except Exception:
+                                    pass
+                                return
+                            try:
+                                written = os.write(fd, buf_holder[0])
+                                buf_holder[0] = buf_holder[0][written:]
+                                if not buf_holder[0]:
+                                    loop.remove_writer(fd)
+                            except (BlockingIOError, InterruptedError):
+                                return
+                            except OSError:
+                                try:
+                                    loop.remove_writer(fd)
+                                except Exception:
+                                    pass
+
+                        try:
+                            loop.add_writer(fd, _flush_pending)
+                        except Exception:
+                            logger.warning(
+                                f"[TerminalSession] 异步注册 PTY 写缓冲失败，丢弃剩余 {len(remaining)} 字节"
+                            )
+                        break
+
+                    if retry_count > 3:
                         logger.warning(
-                            f"[TerminalSession] PTY 写入超时，丢弃剩余 {len(data) - offset} 字节"
+                            f"[TerminalSession] PTY 写入持续拥塞，丢弃剩余 {len(data) - offset} 字节"
                         )
+                        break
+                    r, w, _ = select.select([], [self.master_fd], [], 0.05)
+                    if not w:
                         break
         except OSError as e:
             logger.debug(f"[TerminalSession] write failed: {e}")
@@ -648,8 +689,8 @@ class TerminalSession:
         self._terminate_process_only()
         if title:
             self.title = title
-        if cwd and os.path.isdir(cwd):
-            self.cwd = cwd
+        if cwd and os.path.isdir(cwd) and not is_forbidden_workspace_path(cwd):
+            self.cwd = os.path.abspath(cwd)
         if rows:
             self.rows = max(1, min(int(rows), 1000))
         if cols:
@@ -741,7 +782,7 @@ class TerminalSession:
 
 class TerminalManager:
     """
-    终端单例管理器，维护跨请求 / 跨连接的终端持久会话
+    终端单例管理器，维护跨请求 / 跨连接的终端持久会话（支持按 owner_user_id 租户隔离）
     """
 
     _instance: Optional["TerminalManager"] = None
@@ -749,6 +790,7 @@ class TerminalManager:
     def __init__(self):
         self.sessions: dict[str, TerminalSession] = {}
         self._lock = asyncio.Lock()
+        self._sync_lock = threading.RLock()
 
     @classmethod
     def get_instance(cls) -> "TerminalManager":
@@ -756,8 +798,24 @@ class TerminalManager:
             cls._instance = TerminalManager()
         return cls._instance
 
-    def get_session(self, session_id: str) -> Optional[TerminalSession]:
-        return self.sessions.get(session_id)
+    def _assert_owner(
+        self, session: TerminalSession, owner_user_id: Optional[str]
+    ) -> None:
+        if owner_user_id is not None:
+            if not session.owner_user_id or str(session.owner_user_id) != str(owner_user_id):
+                raise PermissionError(
+                    f"无权操作归属其他用户的终端会话: {session.id}"
+                )
+
+    def get_session(
+        self, session_id: str, owner_user_id: Optional[str] = None
+    ) -> Optional[TerminalSession]:
+        with self._sync_lock:
+            session = self.sessions.get(session_id)
+            if session and owner_user_id is not None:
+                if not session.owner_user_id or str(session.owner_user_id) != str(owner_user_id):
+                    return None
+            return session
 
     def create_session(
         self,
@@ -766,23 +824,26 @@ class TerminalManager:
         cwd: Optional[str] = None,
         rows: int = 24,
         cols: int = 80,
+        owner_user_id: Optional[str] = None,
     ) -> TerminalSession:
-        sid = session_id or str(uuid.uuid4())
-        # 若已存在同名会话且存活，先安全关闭
-        if sid in self.sessions:
-            old = self.sessions[sid]
-            old.terminate()
+        with self._sync_lock:
+            sid = session_id or str(uuid.uuid4())
+            if sid in self.sessions:
+                old = self.sessions[sid]
+                self._assert_owner(old, owner_user_id)
+                old.terminate()
 
-        session = TerminalSession(
-            session_id=sid,
-            title=title,
-            cwd=cwd,
-            rows=rows,
-            cols=cols,
-        )
-        session.start()
-        self.sessions[sid] = session
-        return session
+            session = TerminalSession(
+                session_id=sid,
+                title=title,
+                cwd=cwd,
+                rows=rows,
+                cols=cols,
+                owner_user_id=owner_user_id,
+            )
+            session.start()
+            self.sessions[sid] = session
+            return session
 
     def restart_session(
         self,
@@ -791,19 +852,23 @@ class TerminalManager:
         cwd: Optional[str] = None,
         rows: Optional[int] = None,
         cols: Optional[int] = None,
+        owner_user_id: Optional[str] = None,
     ) -> TerminalSession:
         """热重启会话：保留所有活动的前端 WebSocket 连接与订阅流，直接拉起全新 Shell"""
-        existing = self.sessions.get(session_id)
-        if existing:
-            existing.restart(title=title, cwd=cwd, rows=rows, cols=cols)
-            return existing
-        return self.create_session(
-            session_id=session_id,
-            title=title,
-            cwd=cwd,
-            rows=rows or 24,
-            cols=cols or 80,
-        )
+        with self._sync_lock:
+            existing = self.sessions.get(session_id)
+            if existing:
+                self._assert_owner(existing, owner_user_id)
+                existing.restart(title=title, cwd=cwd, rows=rows, cols=cols)
+                return existing
+            return self.create_session(
+                session_id=session_id,
+                title=title,
+                cwd=cwd,
+                rows=rows or 24,
+                cols=cols or 80,
+                owner_user_id=owner_user_id,
+            )
 
     def get_or_create_session(
         self,
@@ -812,34 +877,48 @@ class TerminalManager:
         cwd: Optional[str] = None,
         rows: int = 24,
         cols: int = 80,
+        owner_user_id: Optional[str] = None,
     ) -> TerminalSession:
-        existing = self.sessions.get(session_id)
-        if existing and existing.is_alive():
-            existing.ensure_event_loop()
-            return existing
+        with self._sync_lock:
+            existing = self.sessions.get(session_id)
+            if existing:
+                self._assert_owner(existing, owner_user_id)
+                if existing.is_alive():
+                    existing.ensure_event_loop()
+                    return existing
+                existing.restart(title=title, cwd=cwd, rows=rows, cols=cols)
+                return existing
 
-        if existing and not existing.is_alive():
-            existing.restart(title=title, cwd=cwd, rows=rows, cols=cols)
-            return existing
+            return self.create_session(
+                session_id=session_id,
+                title=title,
+                cwd=cwd,
+                rows=rows,
+                cols=cols,
+                owner_user_id=owner_user_id,
+            )
 
-        # 如果会话不存在，则重新拉起
-        return self.create_session(
-            session_id=session_id,
-            title=title,
-            cwd=cwd,
-            rows=rows,
-            cols=cols,
-        )
+    def terminate_session(
+        self, session_id: str, owner_user_id: Optional[str] = None
+    ) -> bool:
+        with self._sync_lock:
+            existing = self.sessions.get(session_id)
+            if not existing:
+                return False
+            self._assert_owner(existing, owner_user_id)
+            session = self.sessions.pop(session_id, None)
+            if session:
+                session.terminate()
+                return True
+            return False
 
-    def terminate_session(self, session_id: str) -> bool:
-        session = self.sessions.pop(session_id, None)
-        if session:
-            session.terminate()
-            return True
-        return False
-
-    def list_sessions(self) -> list[dict]:
-        return [s.to_dict() for s in self.sessions.values()]
+    def list_sessions(self, owner_user_id: Optional[str] = None) -> list[dict]:
+        result = []
+        for s in self.sessions.values():
+            if owner_user_id is not None and s.owner_user_id != str(owner_user_id):
+                continue
+            result.append(s.to_dict())
+        return result
 
     def cleanup_all(self):
         """服务器停机或测试重置时清理全部终端进程"""

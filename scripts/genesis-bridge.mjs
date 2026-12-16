@@ -44,7 +44,7 @@ function saveToken(token) {
 function parseArgs() {
   const args = process.argv.slice(2);
   const options = {
-    server: process.env.GENESIS_SERVER || "http://124.221.147.57/genesis",
+    server: process.env.GENESIS_SERVER || "https://localhost:8000",
     token: process.env.GENESIS_TOKEN || getSavedToken() || "",
     dir: process.env.GENESIS_DIR || process.cwd(),
   };
@@ -68,13 +68,13 @@ function parseArgs() {
   node scripts/genesis-bridge.mjs [选项]
 
 \x1b[36m选项:\x1b[0m
-  -s, --server <url>   Genesis 服务端地址 (默认: http://124.221.147.57)
-  -t, --token <jwt>    Genesis 登录用户的 JWT Token 凭证 (提供一次后将自动保存在本地)
+  -s, --server <url>   Genesis 服务端地址 (默认: https://localhost:8000)
+  -t, --token <jwt>    Genesis 登录用户的 Bridge Token 凭证 (提供一次后将自动保存在本地)
   -d, --dir <path>     允许云端 Agent 操作的本地工作区目录 (默认: 当前执行目录)
   -h, --help           查看帮助文档
 
 \x1b[36m示例:\x1b[0m
-  node scripts/genesis-bridge.mjs --token eyJhb... --dir ~/Desktop/my-project
+  node scripts/genesis-bridge.mjs --server https://your-genesis-host --token eyJhb... --dir ~/Desktop/my-project
       `);
       process.exit(0);
     }
@@ -83,30 +83,50 @@ function parseArgs() {
   return options;
 }
 
-const config = parseArgs();
-const WORKSPACE_ROOT = path.resolve(config.dir);
+let config = { server: "https://localhost:8000", token: "", dir: process.cwd() };
+let WORKSPACE_ROOT = path.resolve(config.dir);
+let REAL_WORKSPACE_ROOT = fsSync.existsSync(WORKSPACE_ROOT)
+  ? fsSync.realpathSync(WORKSPACE_ROOT)
+  : WORKSPACE_ROOT;
 
-if (!config.token) {
-  console.error("\x1b[31m[错误] 必须提供身份凭证 --token <jwt>\x1b[0m");
-  console.error("请前往 Genesis 网页端「设置 -> Bridge」页面复制你的登录 Token。");
-  console.error("\x1b[33m运行示例:\x1b[0m");
-  console.error(`  node scripts/genesis-bridge.mjs --server ${config.server} --token <你的Token> --dir ${WORKSPACE_ROOT}\n`);
-  process.exit(1);
-}
+// ── 安全路径解析防穿越（阻断兄弟目录前缀穿越与 symlink 逃逸）──
+export function resolveSafePathForRoot(realRoot, relPath) {
+  const clean = String(relPath || "").trim();
+  if (clean.includes("\0")) {
+    throw new Error(`安全策略拦截：非法路径包含空字节 '${relPath}'`);
+  }
+  const target = path.resolve(realRoot, clean);
 
-if (!fsSync.existsSync(WORKSPACE_ROOT)) {
-  console.error(`\x1b[31m[错误] 指定的工作区目录不存在: ${WORKSPACE_ROOT}\x1b[0m`);
-  process.exit(1);
-}
+  // 对已存在目标直接 realpathSync；对尚不存在的目标向上寻找最近存在的祖先目录做 realpathSync
+  let realTarget;
+  if (fsSync.existsSync(target)) {
+    realTarget = fsSync.realpathSync(target);
+  } else {
+    let cursor = path.dirname(target);
+    const tailSegments = [path.basename(target)];
+    while (!fsSync.existsSync(cursor)) {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      tailSegments.unshift(path.basename(cursor));
+      cursor = parent;
+    }
+    const realAncestor = fsSync.existsSync(cursor) ? fsSync.realpathSync(cursor) : cursor;
+    realTarget = path.resolve(realAncestor, ...tailSegments);
+  }
 
-// ── 安全路径解析防穿越 ──
-function resolveSafePath(relPath) {
-  const clean = (relPath || "").trim();
-  const target = path.resolve(WORKSPACE_ROOT, clean);
-  if (!target.startsWith(WORKSPACE_ROOT)) {
+  const relative = path.relative(realRoot, realTarget);
+  if (
+    relative === ".." ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  ) {
     throw new Error(`安全策略拦截：禁止越权访问工作区外部路径 '${relPath}'`);
   }
-  return target;
+  return realTarget;
+}
+
+function resolveSafePath(relPath) {
+  return resolveSafePathForRoot(REAL_WORKSPACE_ROOT, relPath);
 }
 
 const IGNORE_NAMES = new Set([
@@ -317,7 +337,15 @@ const RPC_HANDLERS = {
       const relFile = path.relative(WORKSPACE_ROOT, target).split(path.sep).join("/");
       for (let i = 0; i < lines.length && matches.length < max_results; i++) {
         const line = lines[i];
-        let isMatch = is_regex && regex ? regex.test(line) : (!case_sensitive ? line.toLowerCase().includes(query.toLowerCase()) : line.includes(query));
+        let isMatch = false;
+        if (is_regex && regex) {
+          isMatch = regex.test(line);
+          regex.lastIndex = 0;
+        } else if (!case_sensitive) {
+          isMatch = line.toLowerCase().includes(query.toLowerCase());
+        } else {
+          isMatch = line.includes(query);
+        }
         if (isMatch) {
           matches.push({ file: relFile, line_number: i + 1, line_content: line.slice(0, 300).trim() });
         }
@@ -403,17 +431,17 @@ const RPC_HANDLERS = {
     };
   },
 
-  // 9. 本地执行 Shell 命令
+  // 9. 本地执行 Shell 命令（仅透传脱敏白名单环境变量，剥离 GENESIS_TOKEN 等敏感凭证）
   "shell.execute": async ({ command, timeout = 60 }) => {
     console.log(`\x1b[36m[命令执行]\x1b[0m ${command}`);
     return new Promise((resolve) => {
       exec(
         command,
         {
-          cwd: WORKSPACE_ROOT,
+          cwd: REAL_WORKSPACE_ROOT,
           timeout: timeout * 1000,
           maxBuffer: 4 * 1024 * 1024,
-          env: { ...process.env, FORCE_COLOR: "0" },
+          env: buildSanitizedShellEnv(),
         },
         (error, stdout, stderr) => {
           if (error && error.killed) {
@@ -443,37 +471,121 @@ const RPC_HANDLERS = {
   },
 };
 
-// ── 格式化 WebSocket URL ──
-function getWsUrl(serverUrl, token) {
-  let url = serverUrl.replace(/^http(s)?:\/\//, (m) => (m.startsWith("https") ? "wss://" : "ws://"));
-  url = url.replace(/\/+$/, "");
-  const needsGenesis = (url.includes("124.221.147.57") || url.includes("petpalapp.cn")) && !url.includes("/genesis");
-  const prefix = needsGenesis ? "/genesis" : "";
-  return `${url}${prefix}/api/bridge/ws?token=${encodeURIComponent(token)}`;
+// ── 白名单子进程环境变量构建（剥离 GENESIS_TOKEN 等敏感机密）──
+const ALLOWED_SHELL_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "LANG",
+  "TERM",
+  "COLORTERM",
+  "SHELL",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "PWD",
+  "NODE_ENV",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT",
+  "WINDIR",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+]);
+
+export function isAllowedRpcMethod(method) {
+  return typeof method === "string" && Object.hasOwn(RPC_HANDLERS, method);
 }
+
+/**
+ * @param {Record<string, string | undefined>} [sourceEnv]
+ * @returns {Record<string, string>}
+ */
+export function buildSanitizedShellEnv(sourceEnv = process.env) {
+  /** @type {Record<string, string>} */
+  const safe = { FORCE_COLOR: "0" };
+  for (const [key, val] of Object.entries(sourceEnv)) {
+    if (val === undefined) continue;
+    const upper = key.toUpperCase();
+    if (/(?:SECRET|TOKEN|PASSWORD|API_KEY|APIKEY|CREDENTIAL|AUTH)/i.test(upper)) {
+      continue;
+    }
+    if (ALLOWED_SHELL_ENV_KEYS.has(upper) || upper.startsWith("LC_") || upper.startsWith("XDG_")) {
+      safe[key] = val;
+    }
+  }
+  return safe;
+}
+
+// ── 格式化 WebSocket URL（不再将 Token 暴露在 URL Query 中，默认升级 wss://）──
+export function getWsUrl(serverUrl) {
+  let raw = String(serverUrl || "").trim();
+  if (!/^https?:\/\//i.test(raw) && !/^wss?:\/\//i.test(raw)) {
+    raw = `https://${raw}`;
+  }
+  let url = raw.replace(/^http(s)?:\/\//i, (m) =>
+    m.toLowerCase().startsWith("https") ? "wss://" : "ws://"
+  );
+  url = url.replace(/\/+$/, "");
+  return `${url}/api/bridge/ws`;
+}
+
+let reconnectAttempt = 0;
+const BASE_RECONNECT_MS = 2000;
+const MAX_RECONNECT_MS = 60000;
+const HEARTBEAT_INTERVAL_MS = 25000;
+const HEARTBEAT_TIMEOUT_MS = 10000;
 
 // ── 建立反向长连接隧道 ──
 function connect() {
-  const wsUrl = getWsUrl(config.server, config.token);
+  const wsUrl = getWsUrl(config.server);
   console.log(`\n\x1b[1m⚡ 正在连接 Genesis 云端网关...\x1b[0m`);
   console.log(`  - 目标地址: ${config.server}`);
-  console.log(`  - 本地工作区: ${WORKSPACE_ROOT}\n`);
+  console.log(`  - 本地工作区: ${REAL_WORKSPACE_ROOT}\n`);
 
   const ws = new WebSocket(wsUrl);
+  let heartbeatTimer = null;
+  let pongTimeoutTimer = null;
+
+  const clearTimers = () => {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (pongTimeoutTimer) {
+      clearTimeout(pongTimeoutTimer);
+      pongTimeoutTimer = null;
+    }
+  };
+
+  const safeSend = (payloadObj) => {
+    if (ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    try {
+      ws.send(JSON.stringify(payloadObj));
+      return true;
+    } catch (err) {
+      console.warn(`\x1b[33m[发送失败]\x1b[0m ${err.message || err}`);
+      return false;
+    }
+  };
 
   ws.addEventListener("open", () => {
-    console.log("\x1b[32m✔ 物理连接握手成功，正在注册本地节点元数据...\x1b[0m");
-    const hello = {
+    console.log("\x1b[32m✔ 物理连接握手成功，正在通过首帧认证注册本地节点元数据...\x1b[0m");
+    safeSend({
       type: "bridge_hello",
+      token: config.token,
       metadata: {
         hostname: os.hostname(),
         platform: process.platform,
         arch: process.arch,
-        cwd: WORKSPACE_ROOT,
+        cwd: REAL_WORKSPACE_ROOT,
         node_version: process.version,
       },
-    };
-    ws.send(JSON.stringify(hello));
+    });
   });
 
   ws.addEventListener("message", async (event) => {
@@ -484,17 +596,39 @@ function connect() {
       return;
     }
 
+    if (msg.type === "bridge_pong") {
+      if (pongTimeoutTimer) {
+        clearTimeout(pongTimeoutTimer);
+        pongTimeoutTimer = null;
+      }
+      return;
+    }
+
     if (msg.type === "bridge_ready") {
+      reconnectAttempt = 0;
       console.log(`\x1b[32m✔ 隧道已就绪！云端 Agent 现在可以实时编辑与操作你的本地代码。\x1b[0m`);
-      console.log(`  工作区挂载目录: ${WORKSPACE_ROOT}`);
+      console.log(`  工作区挂载目录: ${REAL_WORKSPACE_ROOT}`);
       console.log(`  保持当前终端运行，按 Ctrl+C 可断开。\n`);
+      clearTimers();
+      heartbeatTimer = setInterval(() => {
+        if (!safeSend({ type: "bridge_ping", ts: Date.now() })) {
+          return;
+        }
+        if (pongTimeoutTimer) clearTimeout(pongTimeoutTimer);
+        pongTimeoutTimer = setTimeout(() => {
+          console.warn("\x1b[33m! 心跳响应超时，主动断开并重连...\x1b[0m");
+          try {
+            ws.close(4000, "heartbeat timeout");
+          } catch {}
+        }, HEARTBEAT_TIMEOUT_MS);
+      }, HEARTBEAT_INTERVAL_MS);
       return;
     }
 
     const { id, method, params } = msg;
-    if (!id || !method) return;
+    if (!id || typeof method !== "string" || !method) return;
 
-    const handler = RPC_HANDLERS[method];
+    const handler = isAllowedRpcMethod(method) ? RPC_HANDLERS[method] : null;
     let result = null;
     let error = null;
 
@@ -508,19 +642,26 @@ function connect() {
       }
     }
 
-    // 回传 RPC 结果给云端
-    ws.send(
-      JSON.stringify({
-        id,
-        result,
-        error,
-      })
-    );
+    // 回传 RPC 结果给云端（发送前校验 OPEN 状态避免断连抛未捕获异常）
+    safeSend({
+      id,
+      result,
+      error,
+    });
   });
 
   ws.addEventListener("close", (event) => {
-    console.log(`\x1b[33m! 隧道连接已断开 (code: ${event.code})，5秒后自动重连...\x1b[0m`);
-    setTimeout(connect, 5000);
+    clearTimers();
+    if (event.code === 1008) {
+      console.error("\x1b[31m[鉴权失败] Token 无效或已过期 (code: 1008)，已停止重连。\x1b[0m");
+      return;
+    }
+    const backoffMs = Math.min(BASE_RECONNECT_MS * 2 ** reconnectAttempt, MAX_RECONNECT_MS);
+    reconnectAttempt += 1;
+    console.log(
+      `\x1b[33m! 隧道连接已断开 (code: ${event.code})，${Math.round(backoffMs / 1000)} 秒后自动重连 (第 ${reconnectAttempt} 次)...\x1b[0m`
+    );
+    setTimeout(connect, backoffMs);
   });
 
   ws.addEventListener("error", (err) => {
@@ -528,4 +669,33 @@ function connect() {
   });
 }
 
-connect();
+function startCli() {
+  config = parseArgs();
+  WORKSPACE_ROOT = path.resolve(config.dir);
+
+  if (!config.token) {
+    console.error("\x1b[31m[错误] 必须提供身份凭证 --token <jwt>\x1b[0m");
+    console.error("请前往 Genesis 网页端「设置 -> Bridge」页面复制你的登录 Token。");
+    console.error("\x1b[33m运行示例:\x1b[0m");
+    console.error(
+      `  node scripts/genesis-bridge.mjs --server ${config.server} --token <你的Token> --dir ${WORKSPACE_ROOT}\n`
+    );
+    process.exit(1);
+  }
+
+  if (!fsSync.existsSync(WORKSPACE_ROOT)) {
+    console.error(`\x1b[31m[错误] 指定的工作区目录不存在: ${WORKSPACE_ROOT}\x1b[0m`);
+    process.exit(1);
+  }
+
+  REAL_WORKSPACE_ROOT = fsSync.realpathSync(WORKSPACE_ROOT);
+  connect();
+}
+
+const isMainEntry =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+
+if (isMainEntry) {
+  startCli();
+}

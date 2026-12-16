@@ -18,12 +18,11 @@ import {
   Cpu,
   ArrowRight,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useModelConfigStore } from "@/stores/useModelConfigStore";
 import { useSessionStore } from "@/stores/useSessionStore";
 
-import { getApiBaseUrl } from "@/lib/api/client";
-
-const API_BASE_URL = getApiBaseUrl();
+import { apiFetch } from "@/lib/api/client";
 
 export function ModelsTab() {
   const {
@@ -33,9 +32,18 @@ export function ModelsTab() {
     updateModel,
     deleteModel,
     setActiveModelId,
-  } = useModelConfigStore();
+  } = useModelConfigStore(
+    useShallow((s) => ({
+      models: s.models,
+      activeModelId: s.activeModelId,
+      addModel: s.addModel,
+      updateModel: s.updateModel,
+      deleteModel: s.deleteModel,
+      setActiveModelId: s.setActiveModelId,
+    }))
+  );
 
-  const { setSelectedModel } = useSessionStore();
+  const setSelectedModel = useSessionStore((s) => s.setSelectedModel);
 
   const [selectedId, setSelectedId] = useState<string>(activeModelId);
   const [isCreatingNew, setIsCreatingNew] = useState(false);
@@ -46,6 +54,8 @@ export function ModelsTab() {
   const [provider, setProvider] = useState<"openai" | "anthropic">("openai");
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
+  const [savedMaskedKey, setSavedMaskedKey] = useState("");
+  const [hasSavedKey, setHasSavedKey] = useState(false);
   const [contextWindow, setContextWindow] = useState<number>(1048576);
   const [isDefault, setIsDefault] = useState(false);
 
@@ -67,12 +77,14 @@ export function ModelsTab() {
     setProvider("openai");
     setBaseUrl("");
     setApiKey("");
+    setSavedMaskedKey("");
+    setHasSavedKey(false);
     setContextWindow(1048576);
     setIsDefault(models.length === 0);
     setTestResult(null);
   }, [models.length]);
 
-  // 当选择的模型切换或初始化时，同步表单
+  // 当选择的模型切换或初始化时，同步表单（不回填明文 apiKey，仅展示掩码状态）
   useEffect(() => {
     if (models.length === 0) {
       handleStartCreate();
@@ -85,7 +97,9 @@ export function ModelsTab() {
       setModelId(target.modelId);
       setProvider(target.provider);
       setBaseUrl(target.baseUrl);
-      setApiKey(target.apiKey || "");
+      setApiKey("");
+      setSavedMaskedKey(target.maskedApiKey || "");
+      setHasSavedKey(Boolean(target.hasApiKey || target.maskedApiKey));
       setContextWindow(
         target.contextWindow ??
           (target.maxTokens && target.maxTokens > 65536
@@ -137,6 +151,7 @@ export function ModelsTab() {
       });
       setIsCreatingNew(false);
       setSelectedId(newId);
+      setApiKey("");
     } else {
       updateModel(selectedId, {
         name: trimmedName,
@@ -148,6 +163,7 @@ export function ModelsTab() {
         maxTokens: 8192,
         isDefault,
       });
+      setApiKey("");
     }
 
     setSaveSuccessMsg(true);
@@ -175,9 +191,9 @@ export function ModelsTab() {
     setTimeout(() => setSaveSuccessMsg(false), 2000);
   };
 
-  // 连通性测试
+  // 连通性测试（强制携带鉴权凭证；留空时由后端按 model_config_id 回查加密存储的密钥）
   const handleTestConnection = async () => {
-    if (!apiKey.trim()) {
+    if (!apiKey.trim() && !(hasSavedKey && !isCreatingNew)) {
       setTestResult({ success: false, error: "请先填入 API Key 再进行测试" });
       return;
     }
@@ -186,31 +202,25 @@ export function ModelsTab() {
     setTestResult(null);
 
     try {
-      const res = await fetch(`${API_BASE_URL}/api/chat/test-connection`, {
+      const data = await apiFetch<{
+        success: boolean;
+        latency_ms?: number;
+        error?: string;
+      }>("/api/chat/test-connection", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           provider,
           base_url: baseUrl.trim(),
           api_key: apiKey.trim(),
           model: modelId.trim(),
+          model_config_id: !isCreatingNew && selectedId ? selectedId : undefined,
         }),
       });
-
-      if (res.ok) {
-        const data = await res.json();
-        setTestResult({
-          success: data.success,
-          latency_ms: data.latency_ms,
-          error: data.error,
-        });
-      } else {
-        const errJson = await res.json().catch(() => ({}));
-        setTestResult({
-          success: false,
-          error: errJson?.error?.message || `HTTP ${res.status}`,
-        });
-      }
+      setTestResult({
+        success: data.success,
+        latency_ms: data.latency_ms,
+        error: data.error,
+      });
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : String(err);
       const displayMsg =
@@ -452,16 +462,27 @@ export function ModelsTab() {
 
             {/* 5. API Key */}
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-[#A1A1AA] flex items-center gap-1.5">
-                <KeyRound className="w-3 h-3 text-[#71717A]" />
-                <span>API Key</span>
-              </label>
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-medium text-[#A1A1AA] flex items-center gap-1.5">
+                  <KeyRound className="w-3 h-3 text-[#71717A]" />
+                  <span>API Key</span>
+                </label>
+                {hasSavedKey && !isCreatingNew && (
+                  <span className="text-[10px] font-mono text-emerald-400/90">
+                    已加密保存 ({savedMaskedKey || "****"})
+                  </span>
+                )}
+              </div>
               <div className="relative">
                 <input
                   type={showKey ? "text" : "password"}
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
-                  placeholder="sk-xxxxxxxxxxxxxxxxxxxxxxxx"
+                  placeholder={
+                    hasSavedKey && !isCreatingNew
+                      ? `已安全存储 (${savedMaskedKey || "****"})，留空保持不变，输入新密钥即可覆盖`
+                      : "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
+                  }
                   className="w-full h-9 pl-3 pr-10 rounded-xl bg-[#141416] border border-[#2C2C33] text-xs font-mono text-white placeholder-[#52525B] focus:outline-none focus:border-blue-500/60 transition-colors"
                 />
                 <button

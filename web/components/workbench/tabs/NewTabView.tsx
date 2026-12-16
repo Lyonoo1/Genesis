@@ -47,20 +47,17 @@ export function NewTabView({ tabId }: NewTabViewProps) {
     switchNewTabToTool(tabId, "subagent-panel");
   };
 
-  // 快捷键支持：⌘P (文件) 与 ^` (终端)
+  // 快捷键支持：^` (终端)；⌘P 已由全局 CommandPaletteModal 统一接管
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "p") {
+      if (e.ctrlKey && (e.key === "`" || e.code === "Backquote")) {
         e.preventDefault();
-        handleOpenFiles();
-      } else if (e.ctrlKey && (e.key === "`" || e.code === "Backquote")) {
-        e.preventDefault();
-        handleOpenTerminal();
+        switchNewTabToTool(tabId, "terminal");
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [tabId]);
+  }, [tabId, switchNewTabToTool]);
 
   return (
     <div className="flex-1 w-full h-full flex flex-col items-center justify-center p-6 bg-[#161618] select-none overflow-y-auto">

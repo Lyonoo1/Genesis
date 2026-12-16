@@ -198,6 +198,10 @@ def mock_env(monkeypatch):
 
     monkeypatch.setattr(mcp_client_manager, "list_tools", mock_list_tools)
     monkeypatch.setattr(mcp_client_manager, "call_tool", mock_call_tool)
+    monkeypatch.setattr(
+        "core.ssrf_guard._resolve_host_ips",
+        lambda host, port: ["93.184.216.34"],
+    )
 
     client = TestClient(app)
     yield client, in_memory_repo

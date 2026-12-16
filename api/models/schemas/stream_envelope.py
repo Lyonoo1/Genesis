@@ -14,6 +14,7 @@ class StreamChannel(str, Enum):
     WORKBENCH_PTY = "workbench_pty"
     PLAN_STATE = "plan_state"
     CONTEXT_TELEMETRY = "context_telemetry"
+    SUBAGENT = "subagent"
 
     @classmethod
     def _missing_(cls, value: object) -> Optional["StreamChannel"]:
@@ -116,6 +117,14 @@ class EnvelopeEmitter:
         self.turn_id: str = turn_id or f"turn_{uuid.uuid4().hex[:12]}"
         self._seq: int = start_seq
         self._queue: Optional[Any] = None
+        self._closed: bool = False
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    def close(self) -> None:
+        self._closed = True
 
     @property
     def current_seq(self) -> int:
@@ -189,6 +198,7 @@ class QueuedEnvelopeEmitter:
     def __init__(self, parent: EnvelopeEmitter, queue: Any) -> None:
         self._parent = parent
         self._queue = queue
+        self._closed: bool = False
 
     @property
     def turn_id(self) -> str:
@@ -201,6 +211,14 @@ class QueuedEnvelopeEmitter:
     @property
     def queue(self) -> Any:
         return self._queue
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed or self._parent.is_closed
+
+    def close(self) -> None:
+        """仅关闭当前后台队列发射通道，不提前关闭主 emitter（消除 DONE 前后丢帧竞态）"""
+        self._closed = True
 
     def create_envelope(
         self,

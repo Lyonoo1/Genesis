@@ -1,72 +1,80 @@
 "use client";
 
-import React, { useState, useRef, useEffect } from "react";
+import React, { useState, useMemo, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import {
   Bot,
   CheckCircle2,
   Circle,
   Loader2,
-  XCircle,
   Eye,
   ListTree,
   Terminal,
   FileSearch,
   ChevronDown,
-  BrainCircuit,
   Copy,
   Check,
-  Sparkles,
   ShieldAlert,
   Settings,
   FileText,
+  Lock,
+  Send,
+  Square,
+  GitCompare,
+  ArrowRight,
+  Clock,
+  FileCode,
+  AlertCircle,
 } from "lucide-react";
 import {
   SubagentPanelTabConfig,
   SubagentInstance,
+  SubagentStatus,
   useWorkbenchStore,
 } from "@/stores/useWorkbenchStore";
 import { MarkdownRenderer } from "@/components/chat/MarkdownRenderer";
 import { ThinkingPulse } from "@/components/chat/ThinkingPulse";
+import { Badge, Button, PanelHeader, SegmentedControl } from "@/components/ui";
+import { steerSubagentApi, stopSubagentApi } from "@/lib/api/chat";
 
 interface SubagentPanelViewProps {
   tab: SubagentPanelTabConfig;
 }
 
+type DetailSection = "report" | "thinking" | "files";
+
+const ACTIVE_STATUSES: ReadonlySet<SubagentStatus> = new Set<SubagentStatus>([
+  "running",
+  "waiting_lock",
+  "awaiting_approval",
+]);
+
 function StepIcon({ toolName }: { toolName: string }) {
-  if (toolName.includes("read_file")) return <Eye className="w-3.5 h-3.5 text-zinc-400 shrink-0" />;
-  if (toolName.includes("list_dir")) return <ListTree className="w-3.5 h-3.5 text-zinc-400 shrink-0" />;
+  if (toolName.includes("read_file"))
+    return <Eye className="w-3 h-3 text-fg-muted shrink-0" />;
+  if (toolName.includes("list_dir"))
+    return <ListTree className="w-3 h-3 text-fg-muted shrink-0" />;
   if (toolName.includes("grep") || toolName.includes("find"))
-    return <FileSearch className="w-3.5 h-3.5 text-zinc-400 shrink-0" />;
-  if (toolName.includes("execute")) return <Terminal className="w-3.5 h-3.5 text-zinc-400 shrink-0" />;
-  return <Circle className="w-3 h-3 text-zinc-500 shrink-0" />;
+    return <FileSearch className="w-3 h-3 text-fg-muted shrink-0" />;
+  if (
+    toolName.includes("write") ||
+    toolName.includes("edit") ||
+    toolName.includes("delete")
+  )
+    return <FileCode className="w-3 h-3 text-accent shrink-0" />;
+  if (toolName.includes("execute"))
+    return <Terminal className="w-3 h-3 text-fg-muted shrink-0" />;
+  return <Circle className="w-2.5 h-2.5 text-fg-muted shrink-0" />;
 }
 
-function extractStepSummary(steps: SubagentInstance["steps"]): string {
-  const categories = new Set<string>();
-  for (const s of steps) {
-    const name = s.toolName || "";
-    if (name.includes("read_file")) categories.add("读取了文件");
-    else if (name.includes("list_dir")) categories.add("浏览了目录");
-    else if (name.includes("grep") || name.includes("find")) categories.add("检索了代码");
-    else if (name.includes("execute")) categories.add("运行了命令");
-  }
-  if (categories.size === 0) {
-    return `${steps.length} 项操作`;
-  }
-  return Array.from(categories).join(" · ");
-}
-
-/**
- * 兜底识别历史缓存中伪装成 completed 的失败记录，并清洗 Python dict 原始报错串
- */
 function resolveAgentFailure(agent: SubagentInstance): {
   isFailed: boolean;
   errorCode?: string;
   errorMessage: string;
 } {
   const rawSummary = (agent.summary || "").trim();
-  const legacyFailPrefix = /^\[(?:子代理执行完成|Subagent 异常终止|Subagent 调查结束)\][^\n]*未能生成(?:最终)?完整报告:\s*/i;
+  const legacyFailPrefix =
+    /^\[(?:子代理执行完成|Subagent 异常终止|Subagent 调查结束)\][^\n]*未能生成(?:最终)?完整报告:\s*/i;
   const isLegacyFakeCompleted = legacyFailPrefix.test(rawSummary);
 
   const isFailed = agent.status === "failed" || isLegacyFakeCompleted;
@@ -76,12 +84,13 @@ function resolveAgentFailure(agent: SubagentInstance): {
 
   let rawErr =
     (agent.errorMessage || "").trim() ||
-    (isLegacyFakeCompleted ? rawSummary.replace(legacyFailPrefix, "").trim() : rawSummary) ||
+    (isLegacyFakeCompleted
+      ? rawSummary.replace(legacyFailPrefix, "").trim()
+      : rawSummary) ||
     "子代理执行中断，未能生成有效分析报告";
 
   let errorCode = agent.errorCode;
 
-  // 清洗形如 400: {'error': {'code': 'VALIDATION_ERROR', 'message': '...', 'details': None}}
   const msgMatch = rawErr.match(/['"]message['"]\s*:\s*['"]([^'"]+)['"]/);
   const codeMatch = rawErr.match(/['"]code['"]\s*:\s*['"]([^'"]+)['"]/);
   if (msgMatch?.[1]) {
@@ -99,60 +108,241 @@ function resolveAgentFailure(agent: SubagentInstance): {
 }
 
 function getAgentRoleLabel(agentType: SubagentInstance["agentType"]): string {
-  if (agentType === "code_worker") return "代码实现";
-  if (agentType === "verify") return "质量验证";
-  return "调研探索";
+  if (agentType === "code_worker") return "Code Worker";
+  if (agentType === "verify") return "Verify";
+  return "Explore";
+}
+
+function getStatusDisplay(status: SubagentStatus, isFailed: boolean) {
+  if (isFailed || status === "failed") {
+    return {
+      label: "失败",
+      dotClass: "bg-status-danger",
+      textClass: "text-status-danger",
+      tone: "danger" as const,
+    };
+  }
+  switch (status) {
+    case "running":
+      return {
+        label: "运行中",
+        dotClass: "bg-accent animate-pulse",
+        textClass: "text-accent",
+        tone: "accent" as const,
+      };
+    case "waiting_lock":
+      return {
+        label: "等待写锁",
+        dotClass: "bg-status-warning animate-pulse",
+        textClass: "text-status-warning",
+        tone: "warning" as const,
+      };
+    case "awaiting_approval":
+      return {
+        label: "等待审批",
+        dotClass: "bg-status-warning animate-pulse",
+        textClass: "text-status-warning",
+        tone: "warning" as const,
+      };
+    case "terminated":
+      return {
+        label: "已终止",
+        dotClass: "bg-fg-muted",
+        textClass: "text-fg-secondary",
+        tone: "neutral" as const,
+      };
+    default:
+      return {
+        label: "已完成",
+        dotClass: "bg-status-success",
+        textClass: "text-status-success",
+        tone: "success" as const,
+      };
+  }
 }
 
 function sanitizePromptDisplay(prompt: string): string {
-  if (!prompt) return "自主代码库架构与依赖分析调研任务";
-  // 弱化本机绝对用户目录前缀，避免在面客界面暴露冗长的 /Users/xxx/...
+  if (!prompt) return "自主代码库架构与依赖分析任务";
   return prompt.replace(/\/Users\/[^/\s]+\/Desktop\/[^/\s]+\//g, "");
 }
 
+function formatDuration(ms?: number): string {
+  if (!ms || ms <= 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const m = Math.floor(sec / 60);
+  const rem = Math.floor(sec % 60);
+  return `${m}m ${rem}s`;
+}
+
+function formatTokens(n?: number): string {
+  if (!n || n <= 0) return "";
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(n);
+}
+
+/**
+ * 右侧多智能体态势控制台（Precision Graphite 上下双区）：
+ * - 上半区：并行泳道进度列表 + WorkspaceLockManager 实时写锁占用/等待矩阵
+ * - 下半区：选中代理详情（步骤与完整 Markdown 报告 / 思考链 / 修改文件一键跳 Review 过滤 Diff）+ 底部常驻 Inline Steer & 单点终止释放写锁
+ */
 export function SubagentPanelView({ tab }: SubagentPanelViewProps) {
   const router = useRouter();
+  const activeSessionId = useWorkbenchStore((s) => s.activeSessionId);
   const setActiveAgent = useWorkbenchStore((s) => s.setActiveAgent);
-  const [copiedSummary, setCopiedSummary] = useState(false);
-  const [copiedPrompt, setCopiedPrompt] = useState(false);
-  const [isDropdownOpen, setIsDropdownOpen] = useState(false);
+  const openChangesTab = useWorkbenchStore((s) => s.openChangesTab);
+  const markSubagentStopped = useWorkbenchStore((s) => s.markSubagentStopped);
+  const allDiffFiles = useWorkbenchStore((s) => s.allDiffFiles);
+  const lockSnapshot = useWorkbenchStore(
+    (s) => s.workbenchBySession[s.activeSessionId]?.lockSnapshot ?? null
+  );
+
+  const [detailSection, setDetailSection] = useState<DetailSection>("report");
   const [isPromptExpanded, setIsPromptExpanded] = useState(false);
-  const dropdownRef = useRef<HTMLDivElement>(null);
+  const [isStepsOpen, setIsStepsOpen] = useState(true);
+  const [copiedSummary, setCopiedSummary] = useState(false);
+  const [steerInput, setSteerInput] = useState("");
+  const [isSteering, setIsSteering] = useState(false);
+  const [isStopping, setIsStopping] = useState(false);
+  const [controlFeedback, setControlFeedback] = useState<{
+    type: "success" | "error";
+    text: string;
+  } | null>(null);
 
-  useEffect(() => {
-    if (!isDropdownOpen) return;
-    const handleClickOutside = (e: MouseEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
-        setIsDropdownOpen(false);
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setIsDropdownOpen(false);
-    };
-    document.addEventListener("mousedown", handleClickOutside);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", handleClickOutside);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [isDropdownOpen]);
-
-  const [isThinkingOpen, setIsThinkingOpen] = useState(false);
-  const [isActionsOpen, setIsActionsOpen] = useState(true);
-
-  const agents = tab.agents || [];
-  const totalAgents = agents.length;
-  const failedAgents = agents.filter((a) => resolveAgentFailure(a).isFailed).length;
-  const completedAgents = agents.filter(
-    (a) => a.status === "completed" && !resolveAgentFailure(a).isFailed
-  ).length;
-  const runningAgents = agents.filter((a) => a.status === "running").length;
-
+  const agents = useMemo(() => tab.agents || [], [tab.agents]);
   const activeAgent =
     agents.find((a) => a.id === tab.activeAgentId) || agents[0] || null;
   const activeFailure = activeAgent
     ? resolveAgentFailure(activeAgent)
     : { isFailed: false, errorMessage: "" };
+
+  const activeCount = agents.filter((a) => ACTIVE_STATUSES.has(a.status)).length;
+  const waitingLockCount = agents.filter(
+    (a) => a.status === "waiting_lock"
+  ).length;
+  const awaitingApprovalCount = agents.filter(
+    (a) => a.status === "awaiting_approval"
+  ).length;
+  const completedCount = agents.filter(
+    (a) => a.status === "completed" && !resolveAgentFailure(a).isFailed
+  ).length;
+  const failedCount = agents.filter(
+    (a) => resolveAgentFailure(a).isFailed
+  ).length;
+  const totalTokens = agents.reduce((acc, a) => acc + (a.tokensUsed || 0), 0);
+
+  // 实时计时用于运行中的泳道耗时展示
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (activeCount === 0) return;
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [activeCount]);
+
+  useEffect(() => {
+    setIsPromptExpanded(false);
+    setControlFeedback(null);
+  }, [activeAgent?.id]);
+
+  // 名称解析映射：矩阵中始终展示人类可读 displayName，隐藏内部哈希 ID
+  const agentNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const a of agents) {
+      map.set(a.id, a.displayName || getAgentRoleLabel(a.agentType));
+    }
+    return map;
+  }, [agents]);
+
+  // 聚合写锁矩阵：优先使用后端 WorkspaceLockManager 实时快照，缺失时由活跃代理状态派生
+  const lockMatrix = useMemo(() => {
+    const held: Array<{ agentId: string; agentName: string; scopes: string[] }> =
+      [];
+    const waiting: Array<{
+      agentId: string;
+      agentName: string;
+      waitingOnId: string;
+      waitingOnName: string;
+      conflictScope: string;
+    }> = [];
+
+    if (lockSnapshot) {
+      for (const [aid, scopes] of Object.entries(
+        lockSnapshot.writeLocks || {}
+      )) {
+        if (scopes && scopes.length > 0) {
+          held.push({
+            agentId: aid,
+            agentName: agentNameById.get(aid) || "代码实现代理",
+            scopes,
+          });
+        }
+      }
+      for (const w of lockSnapshot.waitingQueue || []) {
+        waiting.push({
+          agentId: w.agentId,
+          agentName: agentNameById.get(w.agentId) || "排队代理",
+          waitingOnId: w.waitingOnAgentId,
+          waitingOnName:
+            agentNameById.get(w.waitingOnAgentId) || "持锁代理",
+          conflictScope: w.conflictScope || w.writeScope.join(", "),
+        });
+      }
+    } else {
+      for (const a of agents) {
+        if (
+          a.agentType === "code_worker" &&
+          (a.status === "running" || a.status === "awaiting_approval")
+        ) {
+          const scopes =
+            a.heldScopes && a.heldScopes.length > 0
+              ? a.heldScopes
+              : a.writeScope || [];
+          if (scopes.length > 0) {
+            held.push({
+              agentId: a.id,
+              agentName: a.displayName || "代码实现代理",
+              scopes,
+            });
+          }
+        } else if (a.status === "waiting_lock" && a.waitingOnAgentId) {
+          waiting.push({
+            agentId: a.id,
+            agentName: a.displayName || "排队代理",
+            waitingOnId: a.waitingOnAgentId,
+            waitingOnName:
+              agentNameById.get(a.waitingOnAgentId) || "持锁代理",
+            conflictScope: a.waitingScope || (a.writeScope || []).join(", "),
+          });
+        }
+      }
+    }
+
+    return { held, waiting };
+  }, [lockSnapshot, agents, agentNameById]);
+
+  // 计算当前选中代理修改的文件（合并 modifiedFiles 与带 agentId 标签的 Diff）
+  const activeAgentModifiedFiles = useMemo(() => {
+    if (!activeAgent) return [];
+    const byPath = new Map<
+      string,
+      { path: string; additions?: number; deletions?: number; hasDiff: boolean }
+    >();
+    for (const p of activeAgent.modifiedFiles || []) {
+      if (p) byPath.set(p, { path: p, hasDiff: false });
+    }
+    for (const df of allDiffFiles || []) {
+      if (df.agentId === activeAgent.id) {
+        byPath.set(df.path, {
+          path: df.path,
+          additions: df.additions,
+          deletions: df.deletions,
+          hasDiff: true,
+        });
+      }
+    }
+    return Array.from(byPath.values());
+  }, [activeAgent, allDiffFiles]);
 
   const isAuthError =
     activeFailure.isFailed &&
@@ -160,432 +350,686 @@ export function SubagentPanelView({ tab }: SubagentPanelViewProps) {
       activeFailure.errorCode === "AUTH_ERROR" ||
       /api\s*key|密钥|401|鉴权/i.test(activeFailure.errorMessage));
 
-  // 切换代理时重置指令折叠态
-  useEffect(() => {
-    setIsPromptExpanded(false);
-  }, [activeAgent?.id]);
+  const isActiveSelected = Boolean(
+    activeAgent && ACTIVE_STATUSES.has(activeAgent.status)
+  );
 
-  const handleCopy = async (text: string, isSummary: boolean) => {
+  const showControlFeedback = (type: "success" | "error", text: string) => {
+    setControlFeedback({ type, text });
+    setTimeout(() => {
+      setControlFeedback((prev) => (prev?.text === text ? null : prev));
+    }, 3500);
+  };
+
+  const handleCopySummary = async () => {
+    if (!activeAgent?.summary) return;
     try {
-      await navigator.clipboard.writeText(text);
-      if (isSummary) {
-        setCopiedSummary(true);
-        setTimeout(() => setCopiedSummary(false), 1500);
-      } else {
-        setCopiedPrompt(true);
-        setTimeout(() => setCopiedPrompt(false), 1500);
-      }
+      await navigator.clipboard.writeText(activeAgent.summary);
+      setCopiedSummary(true);
+      setTimeout(() => setCopiedSummary(false), 1500);
     } catch {}
   };
 
-  const displayPrompt = activeAgent
-    ? sanitizePromptDisplay(activeAgent.taskPrompt)
-    : "";
+  const handleJumpToAgentDiff = (selectedPath?: string) => {
+    if (!activeAgent) return;
+    const agentDiffs = (allDiffFiles || []).filter(
+      (f) =>
+        f.agentId === activeAgent.id ||
+        (activeAgent.modifiedFiles || []).includes(f.path)
+    );
+    openChangesTab(
+      {
+        diffFiles: allDiffFiles && allDiffFiles.length > 0 ? allDiffFiles : agentDiffs,
+        selectedFilePath: selectedPath || agentDiffs[0]?.path,
+        agentFilterId: activeAgent.id,
+      },
+      true,
+      activeSessionId
+    );
+  };
+
+  const handleSteerSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeAgent || !isActiveSelected || isSteering) return;
+    const content = steerInput.trim();
+    if (!content) return;
+    setIsSteering(true);
+    try {
+      const res = await steerSubagentApi(
+        activeSessionId,
+        activeAgent.id,
+        content,
+        true
+      );
+      if (res?.success !== false) {
+        setSteerInput("");
+        showControlFeedback("success", "已实时注入纠偏指令");
+      } else {
+        showControlFeedback("error", res?.message || "纠偏投递失败");
+      }
+    } catch (err) {
+      showControlFeedback(
+        "error",
+        err instanceof Error ? err.message : "纠偏失败"
+      );
+    } finally {
+      setIsSteering(false);
+    }
+  };
+
+  const handleStopAgent = async () => {
+    if (!activeAgent || !isActiveSelected || isStopping) return;
+    setIsStopping(true);
+    try {
+      await stopSubagentApi(activeSessionId, activeAgent.id);
+      markSubagentStopped(activeAgent.id, activeSessionId);
+      showControlFeedback("success", "已单点终止代理并释放全部写锁");
+    } catch (err) {
+      markSubagentStopped(activeAgent.id, activeSessionId);
+      showControlFeedback(
+        "error",
+        err instanceof Error ? err.message : "已标记终止"
+      );
+    } finally {
+      setIsStopping(false);
+    }
+  };
 
   return (
-    <div className="h-full flex flex-col overflow-hidden bg-[#111113] text-[#ECECED]">
-      {/* 顶部一体化胶囊导航与真实状态统计条 */}
-      <div className="px-3 py-2 border-b border-white/[0.06] bg-[#161618] flex items-center justify-between gap-2 shrink-0">
-        {/* 左侧：子代理分段切换栏 */}
-        <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none min-w-0 flex-1">
-          {agents.length === 0 ? (
-            <div className="flex items-center gap-1.5 text-xs text-zinc-500 py-0.5">
-              <Bot className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-              <span>暂无协作代理</span>
-            </div>
-          ) : (
-            agents.map((agent) => {
-              const isSelected = activeAgent?.id === agent.id;
-              const failInfo = resolveAgentFailure(agent);
-              return (
-                <button
-                  key={agent.id}
-                  type="button"
-                  onClick={() => setActiveAgent(agent.id)}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs transition-all duration-150 shrink-0 cursor-pointer select-none ${
-                    isSelected
-                      ? "bg-[#2D2D30] text-white font-medium shadow-sm border border-white/[0.12]"
-                      : "bg-transparent text-[#9E9EA4] hover:text-white hover:bg-white/[0.04] border border-transparent"
-                  }`}
-                  title={`${agent.displayName || "协作代理"} (${getAgentRoleLabel(agent.agentType)})`}
-                >
-                  {agent.status === "running" ? (
-                    <Loader2 className="w-3 h-3 text-amber-400 animate-spin shrink-0" />
-                  ) : failInfo.isFailed ? (
-                    <XCircle className="w-3 h-3 text-rose-400 shrink-0" />
-                  ) : agent.status === "completed" ? (
-                    <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
-                  ) : (
-                    <XCircle className="w-3 h-3 text-zinc-400 shrink-0" />
-                  )}
-                  <span className="truncate max-w-[140px] sm:max-w-[180px]">
-                    {agent.displayName || "协作代理"}
-                  </span>
-                </button>
-              );
-            })
-          )}
-        </div>
-
-        {/* 右侧：准确反映运行/成功/失败的统计胶囊 */}
-        {agents.length > 0 && (
-          <div ref={dropdownRef} className="relative flex items-center gap-1.5 shrink-0 pl-1">
-            {runningAgents > 0 && (
-              <span className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border bg-amber-500/10 text-amber-300 border-amber-500/25 shrink-0">
-                <Loader2 className="w-2.5 h-2.5 animate-spin text-amber-400 shrink-0" />
-                <span>{runningAgents} 运行中</span>
-              </span>
-            )}
-
-            <button
-              type="button"
-              onClick={() => setIsDropdownOpen((prev) => !prev)}
-              className={`flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-medium border transition-all cursor-pointer select-none ${
-                failedAgents > 0
-                  ? "bg-rose-500/10 text-rose-300 border-rose-500/30 hover:bg-rose-500/15"
-                  : isDropdownOpen
-                  ? "bg-[#2D2D30] text-white border-white/[0.2] shadow-sm"
-                  : "bg-white/[0.04] text-[#9E9EA4] hover:text-white hover:bg-white/[0.08] border-white/[0.06]"
-              }`}
-              title="点击查看所有协作代理并切换"
-            >
-              <span>
-                {failedAgents > 0
-                  ? `${completedAgents}/${totalAgents} 成功 · ${failedAgents} 失败`
-                  : `${completedAgents}/${totalAgents} 完成`}
-              </span>
-              <ChevronDown
-                className={`w-2.5 h-2.5 transition-transform duration-150 ${
-                  isDropdownOpen ? "rotate-180 text-white" : "opacity-70"
-                }`}
-              />
-            </button>
-
-            {isDropdownOpen && (
-              <div className="absolute right-0 top-full mt-1.5 z-50 w-72 sm:w-84 rounded-xl bg-[#1A1A1E] border border-white/[0.1] shadow-2xl shadow-black/80 p-1.5 animate-in fade-in zoom-in-95 duration-150 select-none">
-                <div className="flex items-center justify-between px-2.5 py-1.5 mb-1 border-b border-white/[0.06] text-[11px] font-medium text-zinc-400">
-                  <span>协作代理列表</span>
-                  <span className="text-[10px] font-mono text-zinc-500">
-                    共 {totalAgents} 个
-                  </span>
-                </div>
-                <div className="max-h-72 overflow-y-auto space-y-0.5 scrollbar-thin">
-                  {agents.map((agent) => {
-                    const isSelected = activeAgent?.id === agent.id;
-                    const failInfo = resolveAgentFailure(agent);
-                    return (
-                      <button
-                        key={agent.id}
-                        type="button"
-                        onClick={() => {
-                          setActiveAgent(agent.id);
-                          setIsDropdownOpen(false);
-                        }}
-                        className={`w-full flex items-start gap-2.5 px-2.5 py-2 rounded-lg text-left transition-colors cursor-pointer ${
-                          isSelected
-                            ? "bg-[#2A2A2E] text-white border border-white/[0.08]"
-                            : "hover:bg-white/[0.04] text-zinc-300 border border-transparent"
-                        }`}
-                      >
-                        <div className="mt-0.5 shrink-0">
-                          {agent.status === "running" ? (
-                            <Loader2 className="w-3.5 h-3.5 text-amber-400 animate-spin" />
-                          ) : failInfo.isFailed ? (
-                            <XCircle className="w-3.5 h-3.5 text-rose-400" />
-                          ) : agent.status === "completed" ? (
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                          ) : (
-                            <XCircle className="w-3.5 h-3.5 text-zinc-400" />
-                          )}
-                        </div>
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="text-xs font-medium truncate text-white">
-                              {agent.displayName || "协作代理"}
-                            </span>
-                            {isSelected && (
-                              <Check className="w-3 h-3 text-blue-400 shrink-0" />
-                            )}
-                          </div>
-                          {agent.taskPrompt && (
-                            <p className="text-[11px] text-zinc-400/80 truncate mt-0.5">
-                              {sanitizePromptDisplay(agent.taskPrompt)}
-                            </p>
-                          )}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* 主体视口：结论与错误优先，任务指令降噪为默认折叠的次级卡片 */}
-      <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4 scrollbar-thin select-text">
-        {!activeAgent ? (
-          <div className="h-64 flex flex-col items-center justify-center text-center text-zinc-500 space-y-2">
-            <Bot className="w-8 h-8 opacity-40 text-blue-400" />
-            <p className="text-xs">暂无协作代理任务</p>
-            <p className="text-[11px] text-zinc-600 max-w-xs">
-              当主对话委派子代理进行深度调研、实现或验证时，其实时进度与报告将在此呈现。
-            </p>
-          </div>
-        ) : (
-          <div className="space-y-3.5">
-            {/* 1. 语义化角色与权限范围元信息（隐藏无意义的内部 subagent_1_xxx 哈希 ID） */}
-            <div className="flex items-center flex-wrap gap-1.5 text-[11px]">
-              <span
-                className={`px-2 py-0.5 rounded-md border font-medium ${
-                  activeAgent.agentType === "code_worker"
-                    ? "bg-violet-500/12 text-violet-300 border-violet-500/25"
-                    : activeAgent.agentType === "verify"
-                    ? "bg-emerald-500/12 text-emerald-300 border-emerald-500/25"
-                    : "bg-sky-500/12 text-sky-300 border-sky-500/25"
-                }`}
-                title={`实例标识: ${activeAgent.id}`}
-              >
-                {getAgentRoleLabel(activeAgent.agentType)}
-              </span>
-
-              {activeAgent.status === "terminated" && (
-                <span className="px-2 py-0.5 rounded-md bg-amber-500/12 border border-amber-500/25 text-amber-300 font-medium">
-                  已中断
-                </span>
+    <div
+      data-testid="subagent-situation-console"
+      className="h-full flex flex-col overflow-hidden bg-canvas text-fg-primary"
+    >
+      {/* 顶栏：态势统计摘要 */}
+      <PanelHeader
+        title="多智能体态势舱"
+        badge={
+          agents.length > 0 ? (
+            <div className="flex items-center gap-1.5">
+              {activeCount > 0 && (
+                <Badge tone="accent" dot>
+                  {activeCount} 活跃
+                </Badge>
               )}
+              {waitingLockCount > 0 && (
+                <Badge tone="warning" dot>
+                  {waitingLockCount} 等锁
+                </Badge>
+              )}
+              {awaitingApprovalCount > 0 && (
+                <Badge tone="warning" dot>
+                  {awaitingApprovalCount} 待审
+                </Badge>
+              )}
+              <Badge tone={failedCount > 0 ? "danger" : "neutral"}>
+                {completedCount}/{agents.length}
+                {failedCount > 0 ? ` · ${failedCount} 失败` : " 完成"}
+              </Badge>
+            </div>
+          ) : null
+        }
+        actions={
+          totalTokens > 0 ? (
+            <span className="font-mono tabular-nums text-2xs text-fg-muted">
+              {formatTokens(totalTokens)} tok
+            </span>
+          ) : null
+        }
+      />
 
-              {activeAgent.writeScope && activeAgent.writeScope.length > 0 && (
-                <div className="flex items-center gap-1 flex-wrap">
-                  {activeAgent.writeScope.map((scope) => (
-                    <span
-                      key={scope}
-                      className="px-1.5 py-0.5 rounded bg-violet-950/40 border border-violet-500/25 font-mono text-[10px] text-violet-200"
+      {agents.length === 0 ? (
+        <div className="flex-1 flex flex-col items-center justify-center text-center text-fg-muted p-6 space-y-2">
+          <Bot className="w-7 h-7 opacity-40" />
+          <p className="text-xs font-medium text-fg-secondary">
+            暂无多智能体协作任务
+          </p>
+          <p className="text-2xs text-fg-muted max-w-xs leading-relaxed">
+            输入 @swarm 或在复杂任务中派发并行子代理后，并行泳道、写锁矩阵与完整报告将实时汇集于此。
+          </p>
+        </div>
+      ) : (
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          {/* ================================================================= */}
+          {/* 上半区：并行泳道进度列表 + WorkspaceLockManager 实时写锁矩阵       */}
+          {/* ================================================================= */}
+          <div
+            data-testid="subagent-upper-pane"
+            className="shrink-0 max-h-[44%] overflow-y-auto border-b border-hairline bg-panel px-3 py-2.5 space-y-2.5 scrollbar-thin"
+          >
+            {/* 1. 并行泳道进度列表 */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-2xs font-medium text-fg-muted uppercase tracking-wider px-0.5">
+                <span>并行泳道 ({agents.length})</span>
+                <span className="font-mono tabular-nums">
+                  步数 / 耗时 / Token
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                {agents.map((agent) => {
+                  const isSelected = activeAgent?.id === agent.id;
+                  const fail = resolveAgentFailure(agent);
+                  const st = getStatusDisplay(agent.status, fail.isFailed);
+                  const isRunning = ACTIVE_STATUSES.has(agent.status);
+                  const curStep = agent.currentStep ?? agent.steps.length;
+                  const maxSteps = agent.maxSteps || 12;
+                  const pct =
+                    agent.status === "completed"
+                      ? 100
+                      : Math.min(
+                          95,
+                          Math.round((curStep / Math.max(1, maxSteps)) * 100)
+                        );
+                  const elapsed =
+                    agent.durationMs ??
+                    (agent.startedAtMs
+                      ? (agent.endedAtMs || (isRunning ? nowMs : agent.startedAtMs)) -
+                        agent.startedAtMs
+                      : 0);
+
+                  return (
+                    <button
+                      key={agent.id}
+                      type="button"
+                      data-testid={`swimlane-row-${agent.id}`}
+                      onClick={() => setActiveAgent(agent.id)}
+                      className={`w-full text-left px-2.5 py-2 rounded-ctrl border transition-colors cursor-pointer space-y-1.5 ${
+                        isSelected
+                          ? "bg-active border-strong"
+                          : "bg-surface border-hairline hover:bg-hover"
+                      }`}
                     >
-                      🔒 {scope}
-                    </span>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${st.dotClass}`}
+                          />
+                          <span className="px-1.5 py-0.5 rounded-ctrl bg-elevated border border-hairline font-mono text-2xs text-fg-secondary shrink-0 leading-none">
+                            {getAgentRoleLabel(agent.agentType)}
+                          </span>
+                          <span className="text-xs font-medium text-fg-primary truncate">
+                            {agent.displayName || "协作代理"}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0 font-mono tabular-nums text-2xs text-fg-muted">
+                          <span>
+                            {curStep}/{maxSteps}
+                          </span>
+                          {elapsed > 0 && <span>{formatDuration(elapsed)}</span>}
+                          {agent.tokensUsed ? (
+                            <span>{formatTokens(agent.tokensUsed)} tok</span>
+                          ) : null}
+                          <span className={`font-sans font-medium ${st.textClass}`}>
+                            {st.label}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* 极细进度轨 + 锁/审批提示 */}
+                      <div className="flex items-center gap-2">
+                        <div className="flex-1 h-1 rounded-full bg-canvas overflow-hidden">
+                          <div
+                            className={`h-full transition-all duration-300 ${
+                              fail.isFailed
+                                ? "bg-status-danger"
+                                : agent.status === "waiting_lock" ||
+                                  agent.status === "awaiting_approval"
+                                ? "bg-status-warning"
+                                : agent.status === "completed"
+                                ? "bg-status-success"
+                                : "bg-accent"
+                            }`}
+                            style={{ width: `${Math.max(4, pct)}%` }}
+                          />
+                        </div>
+
+                        {agent.status === "waiting_lock" && agent.waitingScope && (
+                          <span className="inline-flex items-center gap-1 text-2xs font-mono text-status-warning truncate max-w-[160px]">
+                            <Lock className="w-2.5 h-2.5 shrink-0" />
+                            <span>等锁: {agent.waitingScope}</span>
+                          </span>
+                        )}
+                        {agent.status === "awaiting_approval" && (
+                          <span className="inline-flex items-center gap-1 text-2xs text-status-warning shrink-0">
+                            <ShieldAlert className="w-2.5 h-2.5" />
+                            <span>挂起审批中</span>
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 2. WorkspaceLockManager 实时写锁占用 / 等待矩阵 */}
+            <div
+              data-testid="workspace-lock-matrix"
+              className="rounded-ctrl border border-hairline bg-surface p-2 space-y-1.5"
+            >
+              <div className="flex items-center justify-between text-2xs text-fg-muted">
+                <span className="inline-flex items-center gap-1 font-medium text-fg-secondary">
+                  <Lock className="w-3 h-3" />
+                  <span>写锁占用与等待矩阵</span>
+                </span>
+                <span className="font-mono tabular-nums">
+                  持有 {lockMatrix.held.length} · 排队 {lockMatrix.waiting.length}
+                </span>
+              </div>
+
+              {lockMatrix.held.length === 0 && lockMatrix.waiting.length === 0 ? (
+                <p className="text-2xs text-fg-muted px-0.5">
+                  当前无排他写锁占用（只读共享模式）
+                </p>
+              ) : (
+                <div className="space-y-1">
+                  {lockMatrix.held.map((entry) => (
+                    <div
+                      key={`held-${entry.agentId}`}
+                      className="flex items-center justify-between gap-2 px-2 py-1 rounded-ctrl bg-panel border border-hairline text-2xs"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="w-1.5 h-1.5 rounded-full bg-status-success shrink-0" />
+                        <span className="font-medium text-fg-primary truncate">
+                          {entry.agentName}
+                        </span>
+                        <span className="text-fg-muted shrink-0">持有</span>
+                      </div>
+                      <div className="flex items-center gap-1 flex-wrap justify-end">
+                        {entry.scopes.map((sc) => (
+                          <span
+                            key={sc}
+                            className="px-1.5 py-0.5 rounded-ctrl bg-elevated border border-hairline font-mono text-2xs text-fg-secondary"
+                          >
+                            {sc}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+
+                  {lockMatrix.waiting.map((w) => (
+                    <div
+                      key={`wait-${w.agentId}`}
+                      className="flex items-center justify-between gap-2 px-2 py-1 rounded-ctrl bg-panel border border-hairline text-2xs"
+                    >
+                      <div className="flex items-center gap-1 min-w-0">
+                        <span className="w-1.5 h-1.5 rounded-full bg-status-warning animate-pulse shrink-0" />
+                        <span className="font-medium text-fg-primary truncate">
+                          {w.agentName}
+                        </span>
+                        <ArrowRight className="w-2.5 h-2.5 text-fg-muted shrink-0" />
+                        <span className="text-status-warning truncate">
+                          等待 {w.waitingOnName}
+                        </span>
+                      </div>
+                      <span className="px-1.5 py-0.5 rounded-ctrl bg-elevated border border-hairline font-mono text-2xs text-status-warning shrink-0">
+                        {w.conflictScope}
+                      </span>
+                    </div>
                   ))}
                 </div>
               )}
             </div>
+          </div>
 
-            {/* 2. 低饱和度可折叠任务指令卡（默认收拢 2 行，不再用刺眼大蓝泡霸屏） */}
-            <div className="rounded-xl border border-white/[0.07] bg-white/[0.025] overflow-hidden">
-              <div className="flex items-center justify-between px-3 py-2 border-b border-white/[0.05]">
-                <button
-                  type="button"
-                  onClick={() => setIsPromptExpanded((prev) => !prev)}
-                  className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400 hover:text-zinc-200 transition-colors cursor-pointer"
-                >
-                  <FileText className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-                  <span>任务指令</span>
-                  <ChevronDown
-                    className={`w-3 h-3 text-zinc-500 transition-transform duration-150 ${
-                      isPromptExpanded ? "rotate-180" : ""
-                    }`}
-                  />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleCopy(activeAgent.taskPrompt || "", false)}
-                  className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06] transition-colors cursor-pointer"
-                  title="复制完整任务指令"
-                >
-                  {copiedPrompt ? (
-                    <>
-                      <Check className="w-3 h-3 text-emerald-400" />
-                      <span className="text-emerald-400">已复制</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3 h-3" />
-                      <span>复制</span>
-                    </>
-                  )}
-                </button>
-              </div>
-              <div
-                onClick={() => !isPromptExpanded && setIsPromptExpanded(true)}
-                className={`px-3 py-2.5 text-xs text-zinc-300/90 leading-relaxed whitespace-pre-wrap break-words ${
-                  !isPromptExpanded
-                    ? "line-clamp-2 cursor-pointer hover:text-zinc-200"
-                    : "max-h-72 overflow-y-auto scrollbar-thin"
-                }`}
-              >
-                {displayPrompt}
-              </div>
-            </div>
-
-            {/* 3. 深度思考折叠仓 */}
-            {activeAgent.thinkingContent && (
-              <div className="rounded-xl border border-white/[0.06] bg-black/40 overflow-hidden shadow-sm">
-                <button
-                  type="button"
-                  onClick={() => setIsThinkingOpen(!isThinkingOpen)}
-                  className="w-full flex items-center justify-between px-3.5 py-2.5 text-left hover:bg-white/[0.02] transition-colors cursor-pointer"
-                >
-                  <div className="flex items-center gap-2 text-xs font-medium text-zinc-300">
-                    <BrainCircuit className="w-3.5 h-3.5 text-blue-400 shrink-0" />
-                    <span>思考逻辑与规划</span>
-                  </div>
-                  <ChevronDown
-                    className={`w-3.5 h-3.5 text-zinc-500 transition-transform duration-200 ${
-                      isThinkingOpen ? "rotate-180" : ""
-                    }`}
-                  />
-                </button>
-                {isThinkingOpen && (
-                  <div className="px-3.5 pb-3.5 pt-1.5 border-t border-white/[0.04] text-[11px] text-zinc-400 font-mono leading-relaxed whitespace-pre-wrap break-words max-h-56 overflow-y-auto scrollbar-thin">
-                    {activeAgent.thinkingContent}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* 4. 工具动作折叠时间线 */}
-            {activeAgent.steps.length > 0 && (
-              <div className="rounded-xl border border-white/[0.06] bg-[#161618] overflow-hidden shadow-sm">
-                <button
-                  type="button"
-                  onClick={() => setIsActionsOpen(!isActionsOpen)}
-                  className="w-full flex items-center justify-between px-3.5 py-2.5 text-left hover:bg-white/[0.02] transition-colors cursor-pointer"
-                >
-                  <div className="flex items-center gap-2 text-xs font-medium text-zinc-200">
-                    {activeAgent.status === "running" ? (
-                      <Loader2 className="w-3.5 h-3.5 text-blue-400 animate-spin shrink-0" />
-                    ) : activeFailure.isFailed ? (
-                      <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                    ) : (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    )}
-                    <span>
-                      {extractStepSummary(activeAgent.steps)} ({activeAgent.steps.length} 步)
+          {/* ================================================================= */}
+          {/* 下半区：选中代理详情 + 底部常驻 Inline Steer & 单点终止释放写锁   */}
+          {/* ================================================================= */}
+          {activeAgent && (
+            <div
+              data-testid="subagent-lower-pane"
+              className="flex-1 min-h-0 flex flex-col overflow-hidden"
+            >
+              {/* 详情子导航条 */}
+              <div className="px-3 py-2 border-b border-hairline bg-canvas flex items-center justify-between gap-2 shrink-0 flex-wrap">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-xs font-semibold text-fg-primary truncate">
+                    {activeAgent.displayName || "协作代理"}
+                  </span>
+                  <Badge
+                    tone={
+                      getStatusDisplay(
+                        activeAgent.status,
+                        activeFailure.isFailed
+                      ).tone
+                    }
+                    dot
+                  >
+                    {
+                      getStatusDisplay(
+                        activeAgent.status,
+                        activeFailure.isFailed
+                      ).label
+                    }
+                  </Badge>
+                  {activeAgent.tokensUsed ? (
+                    <span className="font-mono tabular-nums text-2xs text-fg-muted">
+                      {formatTokens(activeAgent.tokensUsed)} tok
                     </span>
-                  </div>
-                  <ChevronDown
-                    className={`w-3.5 h-3.5 text-zinc-500 transition-transform duration-200 ${
-                      isActionsOpen ? "rotate-180" : ""
-                    }`}
-                  />
-                </button>
+                  ) : null}
+                  {activeAgent.durationMs ? (
+                    <span className="inline-flex items-center gap-0.5 font-mono tabular-nums text-2xs text-fg-muted">
+                      <Clock className="w-2.5 h-2.5" />
+                      {formatDuration(activeAgent.durationMs)}
+                    </span>
+                  ) : null}
+                </div>
 
-                {isActionsOpen && (
-                  <div className="px-3.5 pb-3 pt-1 border-t border-white/[0.04] space-y-1.5 max-h-56 overflow-y-auto scrollbar-thin">
-                    {activeAgent.steps.map((step) => (
-                      <div
-                        key={step.index}
-                        className="flex items-start gap-2 py-1.5 px-2 rounded-lg bg-white/[0.02] text-xs"
+                <SegmentedControl<DetailSection>
+                  ariaLabel="代理详情视图切换"
+                  value={detailSection}
+                  onChange={setDetailSection}
+                  options={[
+                    { value: "report", label: "步骤与报告" },
+                    { value: "thinking", label: "思考链" },
+                    {
+                      value: "files",
+                      label: `修改文件 (${activeAgentModifiedFiles.length})`,
+                    },
+                  ]}
+                />
+              </div>
+
+              {/* 详情可滚动内容体 */}
+              <div className="flex-1 min-h-0 overflow-y-auto px-3.5 py-3 space-y-3 scrollbar-thin select-text">
+                {detailSection === "report" && (
+                  <>
+                    {/* 可折叠任务指令 */}
+                    <div className="rounded-ctrl border border-hairline bg-surface overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() => setIsPromptExpanded((prev) => !prev)}
+                        className="w-full flex items-center justify-between px-2.5 py-1.5 text-2xs text-fg-secondary hover:bg-hover transition-colors cursor-pointer"
                       >
-                        {step.status === "running" ? (
-                          <Loader2 className="w-3.5 h-3.5 text-blue-400 animate-spin shrink-0 mt-0.5" />
-                        ) : (
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5 text-xs">
-                            <span className="text-zinc-500 font-mono text-[11px] shrink-0">
-                              Step {step.index}
-                            </span>
-                            <StepIcon toolName={step.toolName} />
-                            <span className="text-zinc-200 font-mono truncate">
-                              {step.toolName.replace(/^workspace__/, "")}
-                            </span>
+                        <span className="inline-flex items-center gap-1.5 font-medium">
+                          <FileText className="w-3 h-3 text-fg-muted" />
+                          <span>任务指令</span>
+                        </span>
+                        <ChevronDown
+                          className={`w-3 h-3 text-fg-muted transition-transform ${
+                            isPromptExpanded ? "rotate-180" : ""
+                          }`}
+                        />
+                      </button>
+                      <div
+                        className={`px-2.5 pb-2 text-xs text-fg-secondary leading-relaxed whitespace-pre-wrap break-words ${
+                          isPromptExpanded
+                            ? "max-h-56 overflow-y-auto scrollbar-thin"
+                            : "line-clamp-2"
+                        }`}
+                      >
+                        {sanitizePromptDisplay(activeAgent.taskPrompt)}
+                      </div>
+                    </div>
+
+                    {/* 执行步骤左轨时间线 */}
+                    {activeAgent.steps.length > 0 && (
+                      <div className="space-y-1">
+                        <button
+                          type="button"
+                          onClick={() => setIsStepsOpen((prev) => !prev)}
+                          className="inline-flex items-center gap-1.5 text-2xs font-medium text-fg-secondary hover:text-fg-primary cursor-pointer"
+                        >
+                          <ChevronDown
+                            className={`w-3 h-3 text-fg-muted transition-transform ${
+                              !isStepsOpen ? "-rotate-90" : ""
+                            }`}
+                          />
+                          <span>执行步骤 ({activeAgent.steps.length})</span>
+                        </button>
+                        {isStepsOpen && (
+                          <div className="ml-1.5 pl-3 border-l border-hairline space-y-1">
+                            {activeAgent.steps.map((step, idx) => (
+                              <div
+                                key={`${step.toolCallId || step.index}-${idx}`}
+                                className="flex items-start gap-2 py-0.5 text-xs"
+                              >
+                                {step.status === "running" ? (
+                                  <Loader2 className="w-3 h-3 text-accent animate-spin shrink-0 mt-0.5" />
+                                ) : (
+                                  <CheckCircle2 className="w-3 h-3 text-status-success shrink-0 mt-0.5" />
+                                )}
+                                <StepIcon toolName={step.toolName} />
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5 font-mono text-2xs">
+                                    <span className="text-fg-muted tabular-nums">
+                                      #{step.index}
+                                    </span>
+                                    <span className="text-fg-primary truncate">
+                                      {step.toolName.replace(/^workspace__/, "")}
+                                    </span>
+                                  </div>
+                                  {step.preview && (
+                                    <p className="text-2xs text-fg-muted truncate mt-0.5">
+                                      {step.preview}
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
                           </div>
-                          {step.preview && (
-                            <p className="text-[11px] text-zinc-400 mt-1 break-all [overflow-wrap:anywhere] leading-normal font-sans">
-                              {step.preview}
-                            </p>
+                        )}
+                      </div>
+                    )}
+
+                    {/* 等待脉冲 */}
+                    {isActiveSelected &&
+                      !activeAgent.summary &&
+                      !activeFailure.isFailed && (
+                        <div className="py-1">
+                          <ThinkingPulse />
+                        </div>
+                      )}
+
+                    {/* 失败态或完整 Markdown 报告（无 200 字截断） */}
+                    {activeFailure.isFailed ? (
+                      <div className="rounded-card bg-surface border border-hairline border-l-2 border-l-status-danger p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-status-danger">
+                            <ShieldAlert className="w-3.5 h-3.5" />
+                            <span>子代理执行失败</span>
+                          </span>
+                          {activeFailure.errorCode && (
+                            <Badge tone="danger">
+                              {activeFailure.errorCode}
+                            </Badge>
                           )}
                         </div>
+                        <p className="text-xs text-fg-secondary leading-relaxed break-words">
+                          {activeFailure.errorMessage}
+                        </p>
+                        {isAuthError && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => router.push("/settings?tab=models")}
+                          >
+                            <Settings className="w-3 h-3" />
+                            <span>前往配置 API Key</span>
+                          </Button>
+                        )}
                       </div>
-                    ))}
+                    ) : activeAgent.summary ? (
+                      <div className="space-y-2 pt-1">
+                        <div className="flex items-center justify-between pb-1.5 border-b border-hairline">
+                          <span className="text-2xs font-medium text-fg-secondary uppercase tracking-wider">
+                            完整执行报告
+                          </span>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={handleCopySummary}
+                          >
+                            {copiedSummary ? (
+                              <>
+                                <Check className="w-3 h-3 text-status-success" />
+                                <span>已复制</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                <span>复制报告</span>
+                              </>
+                            )}
+                          </Button>
+                        </div>
+                        <div
+                          data-testid="subagent-full-report"
+                          className="text-prose text-fg-primary"
+                        >
+                          <MarkdownRenderer
+                            content={activeAgent.summary}
+                            isStreaming={activeAgent.status === "running"}
+                          />
+                        </div>
+                      </div>
+                    ) : null}
+                  </>
+                )}
+
+                {detailSection === "thinking" && (
+                  <div className="space-y-2">
+                    {activeAgent.thinkingContent ? (
+                      <pre className="p-3 rounded-ctrl border border-hairline bg-surface font-mono text-code text-fg-secondary whitespace-pre-wrap break-words leading-relaxed">
+                        {activeAgent.thinkingContent}
+                      </pre>
+                    ) : (
+                      <p className="text-xs text-fg-muted py-6 text-center">
+                        该子代理暂无思考链输出
+                      </p>
+                    )}
                   </div>
                 )}
-              </div>
-            )}
 
-            {/* 5. 等待脉冲动效 */}
-            {activeAgent.status === "running" && !activeAgent.summary && !activeFailure.isFailed && (
-              <div className="py-2 px-1">
-                <ThinkingPulse />
-              </div>
-            )}
-
-            {/* 6. 结构化失败卡片（优先于结论区：失败态严禁展示绿色“分析调研结论”和“复制报告”） */}
-            {activeFailure.isFailed ? (
-              <div className="rounded-xl bg-rose-950/25 border border-rose-500/30 p-4 space-y-3">
-                <div className="flex items-start gap-2.5">
-                  <ShieldAlert className="w-4 h-4 shrink-0 text-rose-400 mt-0.5" />
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-rose-200">
-                        协作代理执行失败
-                      </span>
-                      {activeFailure.errorCode && (
-                        <span className="px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/25 text-[10px] font-mono text-rose-300">
-                          {activeFailure.errorCode}
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-xs text-rose-200/85 leading-relaxed break-words">
-                      {activeFailure.errorMessage}
-                    </p>
-                  </div>
-                </div>
-
-                {isAuthError && (
-                  <div className="pt-1 flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => router.push("/settings?tab=models")}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/35 text-xs font-medium text-rose-100 transition-colors cursor-pointer"
-                    >
-                      <Settings className="w-3.5 h-3.5" />
-                      <span>前往配置 API Key</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-            ) : activeAgent.summary ? (
-              /* 7. 最终调研结论正文 */
-              <div className="space-y-3 pt-1">
-                <div className="flex items-center justify-between pb-1.5 border-b border-white/[0.06]">
-                  <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-400">
-                    <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                    <span>分析调研结论</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleCopy(activeAgent.summary || "", true)}
-                    className="flex items-center gap-1 px-2 py-1 rounded text-[11px] text-zinc-400 hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer"
-                    title="复制完整报告"
-                  >
-                    {copiedSummary ? (
-                      <>
-                        <Check className="w-3 h-3 text-emerald-400" />
-                        <span className="text-emerald-400">已复制</span>
-                      </>
+                {detailSection === "files" && (
+                  <div className="space-y-2">
+                    {activeAgentModifiedFiles.length === 0 ? (
+                      <p className="text-xs text-fg-muted py-6 text-center">
+                        该子代理未修改工作区文件
+                      </p>
                     ) : (
                       <>
-                        <Copy className="w-3 h-3" />
-                        <span>复制报告</span>
+                        <div className="flex items-center justify-between">
+                          <span className="text-2xs text-fg-secondary">
+                            共修改 {activeAgentModifiedFiles.length} 个文件
+                          </span>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            data-testid="jump-agent-diff-btn"
+                            onClick={() => handleJumpToAgentDiff()}
+                          >
+                            <GitCompare className="w-3 h-3" />
+                            <span>在 Review 中过滤该代理 Diff</span>
+                          </Button>
+                        </div>
+                        <div className="space-y-1">
+                          {activeAgentModifiedFiles.map((file) => (
+                            <button
+                              key={file.path}
+                              type="button"
+                              onClick={() => handleJumpToAgentDiff(file.path)}
+                              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-ctrl bg-surface hover:bg-hover border border-hairline text-left transition-colors cursor-pointer"
+                            >
+                              <span className="inline-flex items-center gap-1.5 min-w-0 font-mono text-xs text-fg-primary">
+                                <FileCode className="w-3.5 h-3.5 text-fg-muted shrink-0" />
+                                <span className="truncate">{file.path}</span>
+                              </span>
+                              <span className="flex items-center gap-1.5 font-mono tabular-nums text-2xs shrink-0">
+                                {typeof file.additions === "number" && (
+                                  <span className="text-status-success">
+                                    +{file.additions}
+                                  </span>
+                                )}
+                                {typeof file.deletions === "number" &&
+                                  file.deletions > 0 && (
+                                    <span className="text-status-danger">
+                                      -{file.deletions}
+                                    </span>
+                                  )}
+                                <ArrowRight className="w-3 h-3 text-fg-muted" />
+                              </span>
+                            </button>
+                          ))}
+                        </div>
                       </>
                     )}
-                  </button>
-                </div>
+                  </div>
+                )}
+              </div>
 
-                <div className="text-sm text-[#ECECED] leading-relaxed select-text space-y-2">
-                  <MarkdownRenderer
-                    content={activeAgent.summary}
-                    isStreaming={activeAgent.status === "running"}
-                  />
+              {/* 底部常驻控制栏：Inline Steer 实时插话框 + 单点终止释放写锁 */}
+              <div className="shrink-0 px-3 py-2 border-t border-hairline bg-panel space-y-1.5">
+                {controlFeedback && (
+                  <div
+                    className={`flex items-center gap-1.5 text-2xs ${
+                      controlFeedback.type === "success"
+                        ? "text-status-success"
+                        : "text-status-danger"
+                    }`}
+                  >
+                    {controlFeedback.type === "success" ? (
+                      <Check className="w-3 h-3 shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-3 h-3 shrink-0" />
+                    )}
+                    <span>{controlFeedback.text}</span>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-1.5">
+                  <form
+                    onSubmit={handleSteerSubmit}
+                    className="flex-1 flex items-center gap-1.5 h-8 bg-surface border border-hairline focus-within:border-strong rounded-ctrl px-2 transition-colors"
+                  >
+                    <input
+                      type="text"
+                      data-testid="subagent-steer-input"
+                      value={steerInput}
+                      onChange={(e) => setSteerInput(e.target.value)}
+                      disabled={!isActiveSelected || isSteering}
+                      placeholder={
+                        isActiveSelected
+                          ? `向「${activeAgent.displayName}」实时插话纠偏...`
+                          : "该代理已结束（仅活跃代理支持实时插话）"
+                      }
+                      className="bg-transparent text-xs text-fg-primary placeholder:text-fg-muted outline-none flex-1 min-w-0 disabled:opacity-50"
+                    />
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="sm"
+                      disabled={
+                        !isActiveSelected || isSteering || !steerInput.trim()
+                      }
+                      loading={isSteering}
+                    >
+                      <Send className="w-3 h-3" />
+                      <span>插话</span>
+                    </Button>
+                  </form>
+
+                  <Button
+                    type="button"
+                    variant="danger"
+                    size="md"
+                    data-testid="subagent-stop-btn"
+                    disabled={!isActiveSelected || isStopping}
+                    loading={isStopping}
+                    onClick={handleStopAgent}
+                    title="单点终止当前代理并立即释放其写锁（唤醒排队代理）"
+                  >
+                    <Square className="w-2.5 h-2.5 fill-current" />
+                    <span>终止并释放锁</span>
+                  </Button>
                 </div>
               </div>
-            ) : null}
-          </div>
-        )}
-      </div>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

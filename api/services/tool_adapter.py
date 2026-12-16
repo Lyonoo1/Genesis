@@ -387,28 +387,6 @@ class ToolAdapter:
         {
             "type": "function",
             "function": {
-                "name": "workspace__dispatch_subagent",
-                "description": "委派独立的只读 Subagent 子代理到代码库进行隔离调查、大范围代码探索或测试验证，避免污染主对话上下文。执行完毕后仅返回高浓缩提炼结果（2,000 字符以内）。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "agent_type": {
-                            "type": "string",
-                            "enum": ["explore", "verify"],
-                            "description": "子代理类型：'explore' 用于代码库检索调研与架构分析；'verify' 用于运行测试与排查报错",
-                        },
-                        "task_prompt": {
-                            "type": "string",
-                            "description": "详细描述需要子代理独立调查并返回的具体问题与目标",
-                        },
-                    },
-                    "required": ["agent_type", "task_prompt"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
                 "name": "workspace__spawn_agent",
                 "description": "异步非阻塞派发独立的 Subagent 子代理并发执行任务。explore/verify 申请共享只读锁，code_worker 必须声明 write_scope 申请排他写作用域锁。启动后立即返回 agent_id，可在同轮连续派发多个并行代理。",
                 "parameters": {

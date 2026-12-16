@@ -47,9 +47,9 @@ export const SidebarSessionItem = React.memo(function SidebarSessionItem({
   if (isEditing) {
     return (
       <div
-        className={`flex items-center gap-2 ${
-          indent ? "pl-7" : "px-2.5"
-        } pr-2.5 h-8 rounded-[8px] bg-[#373839] border border-white/20 w-full`}
+        className={`flex items-center gap-1.5 ${
+          indent ? "pl-6" : "px-2"
+        } pr-2 h-7 rounded-ctrl bg-surface border border-accent w-full`}
         onClick={(e) => e.stopPropagation()}
       >
         <input
@@ -64,21 +64,21 @@ export const SidebarSessionItem = React.memo(function SidebarSessionItem({
               onCancelEditing();
             }
           }}
-          className="w-full bg-transparent text-[13.5px] text-white outline-none border-none p-0"
+          className="w-full bg-transparent text-xs text-fg-primary outline-none border-none p-0"
         />
-        <div className="flex items-center gap-0.5 shrink-0 text-[#8E8E93]">
+        <div className="flex items-center gap-0.5 shrink-0 text-fg-muted">
           <button
             type="button"
             onClick={onSaveTitle}
-            className="p-1 rounded hover:text-white hover:bg-white/10 transition-colors"
+            className="p-0.5 rounded-ctrl hover:text-status-success hover:bg-hover transition-colors cursor-pointer"
             title="确认 (Enter)"
           >
-            <Check className="w-3.5 h-3.5 text-accent-green" />
+            <Check className="w-3.5 h-3.5 text-status-success" />
           </button>
           <button
             type="button"
             onClick={onCancelEditing}
-            className="p-1 rounded hover:text-white hover:bg-white/10 transition-colors"
+            className="p-0.5 rounded-ctrl hover:text-fg-primary hover:bg-hover transition-colors cursor-pointer"
             title="取消 (Esc)"
           >
             <X className="w-3.5 h-3.5" />
@@ -92,22 +92,22 @@ export const SidebarSessionItem = React.memo(function SidebarSessionItem({
     <div
       onClick={onSelect}
       className={`group/session relative flex items-center justify-between ${
-        indent ? "pl-7" : "px-2.5"
-      } pr-2.5 h-8 rounded-[8px] text-[13px] cursor-pointer transition-colors ${
+        indent ? "pl-6" : "px-2.5"
+      } pr-1.5 h-7 rounded-ctrl text-xs cursor-pointer transition-colors ${
         isActive
-          ? "bg-[#373839] text-white font-medium border border-white/[0.08]"
-          : "text-[#D4D4D8] hover:bg-white/[0.05] hover:text-white font-normal border border-transparent"
+          ? "bg-active text-fg-primary font-medium"
+          : "text-fg-secondary hover:bg-hover hover:text-fg-primary font-normal"
       }`}
     >
       {isActive && (
         <span
-          className="absolute left-0.5 top-1.5 bottom-1.5 w-[3px] rounded-full bg-blue-500"
+          className="absolute left-0.5 top-1.5 bottom-1.5 w-[2px] rounded-full bg-accent"
           aria-hidden="true"
         />
       )}
-      <div className="flex items-center gap-1.5 min-w-0 pr-2">
+      <div className="flex items-center gap-1.5 min-w-0 pr-1.5">
         {session.pinned && (
-          <Pin className="w-3 h-3 text-accent-coral fill-accent-coral shrink-0 rotate-45" />
+          <Pin className="w-3 h-3 text-accent shrink-0 rotate-45" />
         )}
         <span className="truncate">{session.title}</span>
       </div>
@@ -123,7 +123,6 @@ export const SidebarSessionItem = React.memo(function SidebarSessionItem({
         onClick={(e) => e.stopPropagation()}
         onMouseDown={(e) => e.stopPropagation()}
       >
-        {/* 1. 更多操作按钮 (...) */}
         <div className="relative" data-menu-container>
           <button
             type="button"
@@ -133,19 +132,18 @@ export const SidebarSessionItem = React.memo(function SidebarSessionItem({
               e.stopPropagation();
               onToggleMenu();
             }}
-            className="p-1 rounded text-[#8E8E93] hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
+            className="p-1 rounded-ctrl text-fg-muted hover:text-fg-primary hover:bg-hover transition-colors cursor-pointer"
             title="更多操作"
           >
             <MoreHorizontal className="w-3.5 h-3.5" />
           </button>
 
-          {/* 下拉浮层 */}
           {isMenuOpen && (
             <div
               data-menu-container
               onMouseDown={(e) => e.stopPropagation()}
               onClick={(e) => e.stopPropagation()}
-              className="absolute right-0 top-7 z-50 w-36 py-1 bg-[#1E1E20] border border-hairline rounded-lg shadow-xl text-xs space-y-0.5 animate-in fade-in zoom-in-95"
+              className="absolute right-0 top-7 z-50 w-36 py-1 bg-elevated border border-strong rounded-card text-xs space-y-0.5"
             >
               <button
                 type="button"
@@ -153,9 +151,9 @@ export const SidebarSessionItem = React.memo(function SidebarSessionItem({
                   e.stopPropagation();
                   onOpenEditModal();
                 }}
-                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-[#ECECED] hover:bg-white/[0.06] text-left cursor-pointer"
+                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-fg-primary hover:bg-hover text-left cursor-pointer"
               >
-                <Edit3 className="w-3.5 h-3.5 text-[#8E8E93]" />
+                <Edit3 className="w-3.5 h-3.5 text-fg-muted" />
                 <span>修改对话信息</span>
               </button>
               <button
@@ -164,23 +162,22 @@ export const SidebarSessionItem = React.memo(function SidebarSessionItem({
                   e.stopPropagation();
                   onTogglePin();
                 }}
-                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-[#ECECED] hover:bg-white/[0.06] text-left cursor-pointer"
+                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-fg-primary hover:bg-hover text-left cursor-pointer"
               >
-                <Pin className="w-3.5 h-3.5 text-[#8E8E93]" />
+                <Pin className="w-3.5 h-3.5 text-fg-muted" />
                 <span>{session.pinned ? "取消置顶" : "置顶会话"}</span>
               </button>
             </div>
           )}
         </div>
 
-        {/* 2. 独立直接归档按钮 */}
         <button
           type="button"
           onClick={(e) => {
             e.stopPropagation();
             onArchive();
           }}
-          className="p-1 rounded text-[#8E8E93] hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
+          className="p-1 rounded-ctrl text-fg-muted hover:text-fg-primary hover:bg-hover transition-colors cursor-pointer"
           title="直接归档对话"
         >
           <Archive className="w-3.5 h-3.5" />

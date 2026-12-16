@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from datetime import datetime, timezone
 from typing import Any, Optional
 import uuid as uuid_mod
@@ -10,13 +12,19 @@ from core.sqlite_db import (
     db_list_sessions,
     db_get_session,
     db_upsert_session,
+    db_bulk_upsert_sessions,
     db_delete_session,
+    db_get_session_capabilities,
+    db_upsert_session_capabilities,
+    run_db,
 )
 from models.schemas.session import (
     SessionCreate,
     SessionUpdate,
     CapabilityItem,
 )
+
+logger = logging.getLogger("genesis.repo.session")
 
 
 class SessionRepository:
@@ -26,21 +34,25 @@ class SessionRepository:
         self._client = client
 
     @property
-    def client(self) -> Client:
-        if self._client is None:
-            self._client = get_supabase_client()
+    def client(self) -> Optional[Client]:
+        if self._client is None and settings.has_active_supabase:
+            try:
+                self._client = get_supabase_client()
+            except Exception:
+                logger.warning("初始化 Supabase 客户端失败，已降级本地 SQLite", exc_info=True)
+                self._client = None
         return self._client
 
     async def list_by_user(self, user_id: str) -> list[dict[str, Any]]:
         """获取用户全部会话，置顶在前，更新时间倒序"""
-        sessions = db_list_sessions(str(user_id))
+        sessions = await run_db(db_list_sessions, str(user_id))
         if sessions:
             return sessions
 
-        if settings.has_active_supabase:
+        if settings.has_active_supabase and self.client:
             try:
-                res = (
-                    self.client.table("sessions")
+                res = await asyncio.to_thread(
+                    lambda: self.client.table("sessions")
                     .select("*")
                     .eq("user_id", str(user_id))
                     .order("pinned", desc=True)
@@ -48,11 +60,10 @@ class SessionRepository:
                     .execute()
                 )
                 if res.data:
-                    for s in res.data:
-                        db_upsert_session(s)
+                    await run_db(db_bulk_upsert_sessions, res.data)
                     return res.data
             except Exception:
-                pass
+                logger.warning("同步云端会话列表失败", exc_info=True)
         return sessions
 
     async def get_by_id(
@@ -60,37 +71,25 @@ class SessionRepository:
     ) -> Optional[dict[str, Any]]:
         """根据 ID 获取单个属于该用户的会话"""
         sid = str(session_id)
-        sess = db_get_session(str(user_id), sid)
+        sess = await run_db(db_get_session, str(user_id), sid)
         if sess:
             return sess
 
-        if settings.has_active_supabase:
+        if settings.has_active_supabase and self.client:
             try:
-                res = (
-                    self.client.table("sessions")
+                res = await asyncio.to_thread(
+                    lambda: self.client.table("sessions")
                     .select("*")
                     .eq("id", sid)
                     .eq("user_id", str(user_id))
                     .execute()
                 )
                 if res.data:
-                    db_upsert_session(res.data[0])
-                    return res.data[0]
+                    return await run_db(db_upsert_session, res.data[0])
             except Exception:
-                pass
+                logger.warning("拉取云端会话 [%s] 失败", sid, exc_info=True)
 
-        # 会话若不存在，物理落地并返回初始化会话
-        now = datetime.now(timezone.utc).isoformat()
-        new_sess = {
-            "id": sid,
-            "user_id": str(user_id),
-            "title": "新对话",
-            "pinned": False,
-            "is_archived": False,
-            "created_at": now,
-            "updated_at": now,
-        }
-        return db_upsert_session(new_sess)
+        return None
 
     async def create(
         self, user_id: str, session_in: SessionCreate
@@ -108,13 +107,15 @@ class SessionRepository:
             "created_at": now,
             "updated_at": now,
         }
-        saved = db_upsert_session(payload)
+        saved = await run_db(db_upsert_session, payload)
 
-        if settings.has_active_supabase:
+        if settings.has_active_supabase and self.client:
             try:
-                self.client.table("sessions").insert(payload).execute()
+                await asyncio.to_thread(
+                    lambda: self.client.table("sessions").insert(payload).execute()
+                )
             except Exception:
-                pass
+                logger.warning("同步创建云端会话 [%s] 失败", sid, exc_info=True)
 
         return saved
 
@@ -142,13 +143,11 @@ class SessionRepository:
             sess["is_archived"] = session_in.is_archived
         sess["updated_at"] = now
 
-        saved = db_upsert_session(sess)
+        saved = await run_db(db_upsert_session, sess)
 
-        if settings.has_active_supabase:
+        if settings.has_active_supabase and self.client:
             try:
-                update_data = {
-                    "updated_at": now,
-                }
+                update_data: dict[str, Any] = {"updated_at": now}
                 if session_in.title is not None:
                     update_data["title"] = session_in.title
                 if session_in.pinned is not None:
@@ -157,29 +156,41 @@ class SessionRepository:
                     update_data["project_id"] = str(session_in.project_id) if session_in.project_id else None
                 if session_in.is_archived is not None:
                     update_data["is_archived"] = session_in.is_archived
-                self.client.table("sessions").update(update_data).eq("id", sid).eq("user_id", str(user_id)).execute()
+                await asyncio.to_thread(
+                    lambda: self.client.table("sessions")
+                    .update(update_data)
+                    .eq("id", sid)
+                    .eq("user_id", str(user_id))
+                    .execute()
+                )
             except Exception:
-                pass
+                logger.warning("同步更新云端会话 [%s] 失败", sid, exc_info=True)
 
         return saved
 
     async def delete(self, user_id: str, session_id: Any) -> bool:
         """物理级联删除会话"""
         sid = str(session_id)
-        db_delete_session(str(user_id), sid)
+        deleted = await run_db(db_delete_session, str(user_id), sid)
 
-        if settings.has_active_supabase:
+        if settings.has_active_supabase and self.client:
             try:
-                self.client.table("sessions").delete().eq("id", sid).eq("user_id", str(user_id)).execute()
+                await asyncio.to_thread(
+                    lambda: self.client.table("sessions")
+                    .delete()
+                    .eq("id", sid)
+                    .eq("user_id", str(user_id))
+                    .execute()
+                )
             except Exception:
-                pass
+                logger.warning("同步删除云端会话 [%s] 失败", sid, exc_info=True)
 
-        return True
+        return deleted or True
 
     async def get_capabilities(
         self, user_id: str, session_id: Any
     ) -> list[dict[str, Any]]:
-        """获取当前会话的能力开关配置"""
+        """获取当前会话的能力开关配置（优先 SQLite 持久化，可选 Supabase 同步）"""
         sid = str(session_id)
         session = await self.get_by_id(user_id, sid)
         if not session:
@@ -189,18 +200,23 @@ class SessionRepository:
                 status_code=404,
             )
 
-        if settings.has_active_supabase:
+        local_caps = await run_db(db_get_session_capabilities, sid)
+        if local_caps:
+            return local_caps
+
+        if settings.has_active_supabase and self.client:
             try:
-                res = (
-                    self.client.table("session_capabilities")
+                res = await asyncio.to_thread(
+                    lambda: self.client.table("session_capabilities")
                     .select("*")
                     .eq("session_id", sid)
                     .execute()
                 )
-                return res.data or []
+                if res.data:
+                    return await run_db(db_upsert_session_capabilities, sid, res.data)
             except Exception:
-                return []
-        return []
+                logger.warning("拉取云端 session_capabilities [%s] 失败", sid, exc_info=True)
+        return local_caps
 
     async def update_capabilities(
         self,
@@ -208,7 +224,7 @@ class SessionRepository:
         session_id: Any,
         capabilities: list[CapabilityItem],
     ) -> list[dict[str, Any]]:
-        """批量更新会话能力开关配置"""
+        """批量更新会话能力开关配置（双模持久化）"""
         sid = str(session_id)
         session = await self.get_by_id(user_id, sid)
         if not session:
@@ -231,14 +247,16 @@ class SessionRepository:
             for item in capabilities
         ]
 
-        if settings.has_active_supabase:
+        saved = await run_db(db_upsert_session_capabilities, sid, records)
+
+        if settings.has_active_supabase and self.client:
             try:
-                res = (
-                    self.client.table("session_capabilities")
+                await asyncio.to_thread(
+                    lambda: self.client.table("session_capabilities")
                     .upsert(records, on_conflict="session_id,capability_type,capability_id")
                     .execute()
                 )
-                return res.data or records
             except Exception:
-                return records
-        return records
+                logger.warning("同步写入云端 session_capabilities [%s] 失败", sid, exc_info=True)
+        return saved
+

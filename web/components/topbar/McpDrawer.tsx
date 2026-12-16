@@ -11,6 +11,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useMarketplaceStore } from "@/stores/useMarketplaceStore";
 
 export function McpDrawer() {
@@ -22,7 +23,17 @@ export function McpDrawer() {
     refreshMcpServer,
     addMcpServer,
     removeMcpServer,
-  } = useMarketplaceStore();
+  } = useMarketplaceStore(
+    useShallow((s) => ({
+      mcpServers: s.mcpServers,
+      isMcpDrawerOpen: s.isMcpDrawerOpen,
+      closeMcpDrawer: s.closeMcpDrawer,
+      toggleMcpTool: s.toggleMcpTool,
+      refreshMcpServer: s.refreshMcpServer,
+      addMcpServer: s.addMcpServer,
+      removeMcpServer: s.removeMcpServer,
+    }))
+  );
 
   const [expandedServers, setExpandedServers] = useState<Record<string, boolean>>({
     "mcp-github": true,

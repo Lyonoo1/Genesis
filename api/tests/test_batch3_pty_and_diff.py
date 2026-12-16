@@ -182,6 +182,9 @@ def test_edit_file_snapshot_revert_patch_and_dirty_tracker(client, temp_ws, monk
     target_file.write_text(original_code, encoding="utf-8")
 
     session_id = f"sess_diff_{uuid.uuid4().hex[:8]}"
+    from core.sqlite_db import db_upsert_session
+
+    db_upsert_session({"id": session_id, "user_id": dummy_auth_user().id, "title": "diff test"})
 
     # 1. 执行 edit_file 修改代码
     edit_res = WorkspaceToolExecutor.edit_file(
@@ -236,6 +239,9 @@ def test_accept_patch_and_plan_decision(client, temp_ws, monkeypatch):
     target_file.write_text('{"env": "development"}', encoding="utf-8")
 
     session_id = f"sess_plan_{uuid.uuid4().hex[:8]}"
+    from core.sqlite_db import db_upsert_session
+
+    db_upsert_session({"id": session_id, "user_id": dummy_auth_user().id, "title": "plan test"})
 
     edit_res = WorkspaceToolExecutor.edit_file(
         workspace_root=temp_ws,

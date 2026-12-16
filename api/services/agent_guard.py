@@ -5,7 +5,9 @@ import re
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Optional
+from urllib.parse import urlparse
 
+from core.crypto import is_masked_placeholder
 from core.exceptions import AppException
 from core.sqlite_db import db_list_models
 
@@ -15,6 +17,46 @@ logger = logging.getLogger("genesis.agent_guard")
 # ============================================================================
 # 1. 模型上下文窗口真实推断与凭据回查
 # ============================================================================
+
+
+def default_base_url_for_provider(provider: Optional[str]) -> str:
+    prov = (provider or "").strip().lower()
+    if prov == "anthropic":
+        return "https://api.anthropic.com"
+    return "https://api.openai.com/v1"
+
+
+_default_base_url_for_provider = default_base_url_for_provider
+
+
+def extract_url_origin(url: Optional[str]) -> Optional[tuple[str, str, int]]:
+    """规范化提取 HTTP/HTTPS URL 的同源三元组 (scheme, host, port)；非法、含凭据/反斜杠或非 HTTP(S) URL 返回 None。"""
+    raw = (url or "").strip()
+    if not raw or any(ch in raw for ch in ("\r", "\n", "\t")):
+        return None
+    try:
+        parsed = urlparse(raw)
+        scheme = (parsed.scheme or "").lower()
+        raw_netloc = parsed.netloc or ""
+        if scheme not in ("http", "https"):
+            return None
+        if "\\" in raw_netloc or "@" in raw_netloc:
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+        if not hostname:
+            return None
+        parsed_port = parsed.port
+        if parsed_port is not None:
+            if parsed_port < 1 or parsed_port > 65535:
+                return None
+            port = parsed_port
+        else:
+            port = 443 if scheme == "https" else 80
+        return (scheme, hostname, port)
+    except ValueError:
+        return None
 
 
 def infer_model_context_window(
@@ -56,10 +98,18 @@ def resolve_effective_model_credentials(
     provider: Optional[str] = None,
     context_window: Optional[int] = None,
 ) -> dict[str, Any]:
-    """统一解析有效模型配置：优先请求显式传入，缺失时自动从用户已保存的 model_configs 回查兜底。"""
+    """统一解析有效模型配置：优先请求显式传入，缺失时自动从用户已保存的 model_configs 回查兜底。
+
+    安全约束：
+    - 脱敏掩码占位符（如 sk-****abcd）绝不当作有效明文密钥透传。
+    - 当请求显式传入 base_url 时，仅允许匹配与该 base_url 同源 (scheme + host + port) 的已保存配置
+      回填解密密钥，严禁将用户已保存密钥灌入不同源的外部地址导致凭据外泄。
+    """
     resolved_model = (model or "").strip() or "gpt-4o"
-    resolved_key = (api_key or "").strip() or None
-    resolved_base = (base_url or "").strip() or None
+    raw_key = (api_key or "").strip()
+    resolved_key = None if (not raw_key or is_masked_placeholder(raw_key)) else raw_key
+    explicit_base = (base_url or "").strip() or None
+    resolved_base = explicit_base
     resolved_provider = (provider or "").strip() or None
     resolved_window = context_window
 
@@ -71,9 +121,25 @@ def resolve_effective_model_credentials(
             saved_models = []
 
         if saved_models:
+            candidates = saved_models
+            if explicit_base is not None:
+                req_origin = extract_url_origin(explicit_base)
+                if req_origin is None:
+                    candidates = []
+                else:
+                    candidates = [
+                        item
+                        for item in saved_models
+                        if extract_url_origin(
+                            str(item.get("baseUrl") or "").strip()
+                            or _default_base_url_for_provider(item.get("provider"))
+                        )
+                        == req_origin
+                    ]
+
             matched = None
             # 1) 优先精确匹配 modelId / name 且带有效 apiKey
-            for item in saved_models:
+            for item in candidates:
                 item_key = str(item.get("apiKey") or "").strip()
                 if not item_key:
                     continue
@@ -85,13 +151,13 @@ def resolve_effective_model_credentials(
                     break
             # 2) 回退到用户的默认模型（带有效 apiKey）
             if matched is None:
-                for item in saved_models:
+                for item in candidates:
                     if item.get("isDefault") and str(item.get("apiKey") or "").strip():
                         matched = item
                         break
             # 3) 回退到任意一个配置了有效 apiKey 的模型
             if matched is None:
-                for item in saved_models:
+                for item in candidates:
                     if str(item.get("apiKey") or "").strip():
                         matched = item
                         break

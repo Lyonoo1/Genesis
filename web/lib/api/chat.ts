@@ -1,7 +1,7 @@
 import { getAuthToken, getApiBaseUrl, apiFetch } from "./client";
 import { parseSSEStream, SSEEventHandler, SSEEventCallback } from "./streaming";
 import type { DispatchContext } from "@/services/streamDispatcher";
-import { Message } from "@/types";
+import { AttachedContextItem, Message } from "@/types";
 
 
 export interface SendMessageStreamParams {
@@ -11,8 +11,10 @@ export interface SendMessageStreamParams {
   skillId?: string | null;
   model?: string;
   mode?: "plan" | "act";
+  swarm_mode?: boolean;
   permission_mode?: "accept_edits" | "default" | "review_all";
   allow_ask_user?: boolean;
+  attached_contexts?: AttachedContextItem[];
   api_key?: string;
   base_url?: string;
   provider?: string;
@@ -22,6 +24,8 @@ export interface SendMessageStreamParams {
   dispatchContext?: DispatchContext;
   useDispatcher?: boolean;
   onEvent?: SSEEventHandler;
+  onDispatchSuccess?: () => void;
+  onDispatchFailure?: () => void;
 }
 
 /**
@@ -35,8 +39,10 @@ export async function sendMessageStream({
   skillId,
   model,
   mode = "act",
+  swarm_mode = false,
   permission_mode = "accept_edits",
   allow_ask_user = true,
+  attached_contexts,
   api_key,
   base_url,
   provider,
@@ -46,6 +52,8 @@ export async function sendMessageStream({
   dispatchContext,
   useDispatcher,
   onEvent,
+  onDispatchSuccess,
+  onDispatchFailure,
 }: SendMessageStreamParams): Promise<void> {
   const token = getAuthToken();
   const baseUrl = getApiBaseUrl();
@@ -90,8 +98,12 @@ export async function sendMessageStream({
           skill_id: skillId,
           model,
           mode,
+          swarm_mode,
           permission_mode,
           allow_ask_user,
+          ...(attached_contexts && attached_contexts.length > 0
+            ? { attached_contexts }
+            : {}),
           api_key,
           base_url,
           provider,
@@ -102,6 +114,7 @@ export async function sendMessageStream({
       });
 
       if (res.ok && res.body) {
+        onDispatchSuccess?.();
         const reader = res.body.getReader();
         await parseSSEStream(reader, handleEvent, signal);
         return;
@@ -114,22 +127,24 @@ export async function sendMessageStream({
       if (signal?.aborted) {
         throw err;
       }
-      // 若用户已配置自己的 API Key，严禁静默降级假伪装，真实反馈异常
-      if (api_key) {
-        handleEvent({
-          event: "text_delta",
-          data: {
-            delta: `\n\n⚠️ **连接后端大模型异常**: ${err instanceof Error ? err.message : String(err)}\n\n请检查后端服务是否正常运行。`,
-          },
-        });
-        handleEvent({ event: "done", data: {} });
+      const allowMockFallback =
+        process.env.NEXT_PUBLIC_ENABLE_MOCK_STREAM === "true" && !api_key;
+      if (allowMockFallback) {
+        console.warn("NEXT_PUBLIC_ENABLE_MOCK_STREAM=true，切换到本地 Mock 演示流:", err);
+        onDispatchSuccess?.();
+        await runMockSSEStream({ sessionId, content, skillId, signal, onEvent: handleEvent });
         return;
       }
-      console.warn("Backend stream endpoint unavailable, switching to local adaptive Mock stream:", err);
+      onDispatchFailure?.();
+      handleEvent({
+        event: "text_delta",
+        data: {
+          delta: `\n\n⚠️ **连接后端大模型异常**: ${err instanceof Error ? err.message : String(err)}\n\n请检查后端服务状态、登录态与模型配置。`,
+        },
+      });
+      handleEvent({ event: "done", data: {} });
+      return;
     }
-
-    // 优雅降级：仅在无任何模型凭据的脱机预览模式下作为打字机演示
-    await runMockSSEStream({ sessionId, content, skillId, signal, onEvent: handleEvent });
   } finally {
     if (dispatcher) {
       dispatcher.flush();
@@ -423,11 +438,15 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) {
       return reject(new DOMException("Aborted", "AbortError"));
     }
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener("abort", () => {
+    const onAbort = () => {
       clearTimeout(timer);
       reject(new DOMException("Aborted", "AbortError"));
-    });
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 

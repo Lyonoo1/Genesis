@@ -16,6 +16,7 @@ import {
   Edit3,
   HardDrive,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useSessionStore } from "@/stores/useSessionStore";
 import { useChatStore } from "@/stores/useChatStore";
 import { Session, Project } from "@/types";
@@ -46,7 +47,28 @@ export function ProjectTree() {
     openStopAndArchiveModal,
     showArchiveToast,
     openDeleteProjectModal,
-  } = useSessionStore();
+  } = useSessionStore(
+    useShallow((s) => ({
+      projects: s.projects,
+      sessions: s.sessions,
+      activeSessionId: s.activeSessionId,
+      toggleProjectExpand: s.toggleProjectExpand,
+      setActiveProjectId: s.setActiveProjectId,
+      setActiveSessionId: s.setActiveSessionId,
+      togglePinSession: s.togglePinSession,
+      archiveSession: s.archiveSession,
+      addProject: s.addProject,
+      updateProjectName: s.updateProjectName,
+      archiveProject: s.archiveProject,
+      createSession: s.createSession,
+      editingSessionId: s.editingSessionId,
+      setEditingSessionId: s.setEditingSessionId,
+      updateSessionTitle: s.updateSessionTitle,
+      openStopAndArchiveModal: s.openStopAndArchiveModal,
+      showArchiveToast: s.showArchiveToast,
+      openDeleteProjectModal: s.openDeleteProjectModal,
+    }))
+  );
 
   const [activeMenuId, setActiveMenuId] = useState<string | null>(null);
   const [activeProjectMenuId, setActiveProjectMenuId] = useState<string | null>(null);
@@ -252,15 +274,15 @@ export function ProjectTree() {
     <div className="flex-1 overflow-y-auto overflow-x-hidden px-2 py-3 select-none scrollbar-hover space-y-4">
       {/* 1. 项目分区 (Projects) */}
       <div className="space-y-1">
-        <div className="sticky top-0 z-10 bg-[#262628]/95 backdrop-blur-sm group/project-header flex items-center justify-between px-2.5 pb-1 text-[12px] font-medium text-[#7E7E82] h-7">
+        <div className="sticky top-0 z-10 bg-panel/95 backdrop-blur-sm group/project-header flex items-center justify-between px-2 pb-1 text-2xs font-medium text-fg-muted h-7">
           <button
             type="button"
             onClick={() => setIsProjectsOpen(!isProjectsOpen)}
-            className="flex items-center gap-1 hover:text-[#ECECED] transition-colors cursor-pointer"
+            className="flex items-center gap-1 hover:text-fg-primary transition-colors cursor-pointer"
           >
             <span>项目</span>
             <ChevronRight
-              className={`w-3.5 h-3.5 text-[#7E7E82] transition-all duration-150 ${
+              className={`w-3.5 h-3.5 text-fg-muted transition-all duration-150 ${
                 !isProjectsOpen
                   ? "opacity-100"
                   : "opacity-0 group-hover/project-header:opacity-100"
@@ -268,8 +290,8 @@ export function ProjectTree() {
             />
           </button>
 
-          {/* 右侧更多与新建图标组 (截图同款 ... 与 +，平时隐藏，hover 展现) */}
-          <div className="flex items-center gap-1.5 text-[#7E7E82] opacity-0 group-hover/project-header:opacity-100 transition-opacity">
+          {/* 右侧更多与新建图标组 (平时隐藏，hover 展现) */}
+          <div className="flex items-center gap-1 text-fg-muted opacity-0 group-hover/project-header:opacity-100 transition-opacity">
             <button
               type="button"
               data-menu-container
@@ -278,7 +300,7 @@ export function ProjectTree() {
                 e.stopPropagation();
                 setIsGlobalProjectMenuOpen(!isGlobalProjectMenuOpen);
               }}
-              className="p-0.5 rounded hover:text-[#ECECED] hover:bg-white/[0.06] transition-colors"
+              className="p-0.5 rounded-ctrl hover:text-fg-primary hover:bg-hover transition-colors cursor-pointer"
               title="项目选项"
             >
               <MoreHorizontal className="w-3.5 h-3.5" />
@@ -289,8 +311,8 @@ export function ProjectTree() {
                 e.stopPropagation();
                 handleCreateProjectFromFolder();
               }}
-              className="p-0.5 rounded hover:text-[#ECECED] hover:bg-white/[0.06] transition-colors cursor-pointer"
-              title="选择本地文件夹新建项目 (Codex 模式)"
+              className="p-0.5 rounded-ctrl hover:text-fg-primary hover:bg-hover transition-colors cursor-pointer"
+              title="选择本地文件夹新建项目"
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
@@ -301,15 +323,15 @@ export function ProjectTree() {
             <div
               data-menu-container
               onMouseDown={(e) => e.stopPropagation()}
-              className="absolute right-2 top-7 z-50 w-44 py-1 bg-[#1E1E20] border border-hairline rounded-lg shadow-xl text-xs space-y-0.5 animate-in fade-in zoom-in-95"
+              className="absolute right-2 top-7 z-50 w-44 py-1 bg-elevated border border-strong rounded-card text-xs space-y-0.5"
               onClick={(e) => e.stopPropagation()}
             >
               <button
                 type="button"
                 onClick={handleCreateProjectFromFolder}
-                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-[#ECECED] hover:bg-white/[0.06] text-left cursor-pointer"
+                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-fg-primary hover:bg-hover text-left cursor-pointer"
               >
-                <HardDrive className="w-3.5 h-3.5 text-accent-green" />
+                <HardDrive className="w-3.5 h-3.5 text-status-success" />
                 <span>选择本地文件夹新建</span>
               </button>
               <button
@@ -319,9 +341,9 @@ export function ProjectTree() {
                   setIsProjectsOpen(true);
                   setIsCreateProjectModalOpen(true);
                 }}
-                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-[#8E8E93] hover:text-white hover:bg-white/[0.06] text-left cursor-pointer"
+                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-fg-secondary hover:text-fg-primary hover:bg-hover text-left cursor-pointer"
               >
-                <Plus className="w-3.5 h-3.5 text-[#8E8E93]" />
+                <Plus className="w-3.5 h-3.5 text-fg-muted" />
                 <span>新建空白项目...</span>
               </button>
               <button
@@ -333,9 +355,9 @@ export function ProjectTree() {
                     if (!p.isExpanded) toggleProjectExpand(p.id);
                   });
                 }}
-                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-[#ECECED] hover:bg-white/[0.06] text-left"
+                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-fg-primary hover:bg-hover text-left cursor-pointer"
               >
-                <ChevronDown className="w-3.5 h-3.5 text-[#8E8E93]" />
+                <ChevronDown className="w-3.5 h-3.5 text-fg-muted" />
                 <span>展开所有项目</span>
               </button>
               <button
@@ -346,9 +368,9 @@ export function ProjectTree() {
                     if (p.isExpanded) toggleProjectExpand(p.id);
                   });
                 }}
-                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-[#ECECED] hover:bg-white/[0.06] text-left"
+                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-fg-primary hover:bg-hover text-left cursor-pointer"
               >
-                <ChevronRight className="w-3.5 h-3.5 text-[#8E8E93]" />
+                <ChevronRight className="w-3.5 h-3.5 text-fg-muted" />
                 <span>折叠所有项目</span>
               </button>
             </div>
@@ -361,8 +383,8 @@ export function ProjectTree() {
             className="px-1 py-1"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center gap-2 px-2.5 h-8 rounded-[8px] bg-[#373839] border border-white/20">
-              <Folder className="w-4 h-4 text-[#ECECED] stroke-[1.6] shrink-0" />
+            <div className="flex items-center gap-2 px-2 h-7 rounded-ctrl bg-surface border border-accent">
+              <Folder className="w-3.5 h-3.5 text-fg-secondary stroke-[1.6] shrink-0" />
               <input
                 type="text"
                 autoFocus
@@ -377,16 +399,16 @@ export function ProjectTree() {
                   }
                 }}
                 placeholder="项目名称..."
-                className="w-full bg-transparent text-[13.5px] text-white placeholder-[#7E7E82] outline-none border-none p-0"
+                className="w-full bg-transparent text-xs text-fg-primary placeholder:text-fg-muted outline-none border-none p-0"
               />
-              <div className="flex items-center gap-0.5 shrink-0 text-[#8E8E93]">
+              <div className="flex items-center gap-0.5 shrink-0 text-fg-muted">
                 <button
                   type="button"
                   onClick={handleConfirmCreateProject}
-                  className="p-1 rounded hover:text-white hover:bg-white/10 transition-colors"
+                  className="p-0.5 rounded-ctrl hover:text-status-success hover:bg-hover transition-colors cursor-pointer"
                   title="确认创建 (Enter)"
                 >
-                  <Check className="w-3.5 h-3.5 text-accent-green" />
+                  <Check className="w-3.5 h-3.5 text-status-success" />
                 </button>
                 <button
                   type="button"
@@ -394,7 +416,7 @@ export function ProjectTree() {
                     setIsCreatingProject(false);
                     setNewProjectName("");
                   }}
-                  className="p-1 rounded hover:text-white hover:bg-white/10 transition-colors"
+                  className="p-0.5 rounded-ctrl hover:text-fg-primary hover:bg-hover transition-colors cursor-pointer"
                   title="取消 (Esc)"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -418,10 +440,10 @@ export function ProjectTree() {
                   {/* 项目文件夹头部行 */}
                   {isEditing ? (
                     <div
-                      className="flex items-center gap-2 px-2.5 h-8 rounded-[8px] bg-[#373839] border border-white/20 w-full"
+                      className="flex items-center gap-2 px-2 h-7 rounded-ctrl bg-surface border border-accent w-full"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <Folder className="w-4 h-4 text-[#ECECED] stroke-[1.6] shrink-0" />
+                      <Folder className="w-3.5 h-3.5 text-fg-secondary stroke-[1.6] shrink-0" />
                       <input
                         type="text"
                         autoFocus
@@ -434,21 +456,21 @@ export function ProjectTree() {
                             setEditingProjectId(null);
                           }
                         }}
-                        className="w-full bg-transparent text-[13.5px] text-white outline-none border-none p-0"
+                        className="w-full bg-transparent text-xs text-fg-primary outline-none border-none p-0"
                       />
-                      <div className="flex items-center gap-0.5 shrink-0 text-[#8E8E93]">
+                      <div className="flex items-center gap-0.5 shrink-0 text-fg-muted">
                         <button
                           type="button"
                           onClick={() => handleSaveProjectName(project.id)}
-                          className="p-1 rounded hover:text-white hover:bg-white/10 transition-colors"
+                          className="p-0.5 rounded-ctrl hover:text-status-success hover:bg-hover transition-colors cursor-pointer"
                           title="确认 (Enter)"
                         >
-                          <Check className="w-3.5 h-3.5 text-accent-green" />
+                          <Check className="w-3.5 h-3.5 text-status-success" />
                         </button>
                         <button
                           type="button"
                           onClick={() => setEditingProjectId(null)}
-                          className="p-1 rounded hover:text-white hover:bg-white/10 transition-colors"
+                          className="p-0.5 rounded-ctrl hover:text-fg-primary hover:bg-hover transition-colors cursor-pointer"
                           title="取消 (Esc)"
                         >
                           <X className="w-3.5 h-3.5" />
@@ -458,13 +480,13 @@ export function ProjectTree() {
                   ) : (
                     <div
                       onClick={() => handleToggleProject(project)}
-                      className="group/project relative flex items-center justify-between px-2.5 h-8 rounded-[8px] text-[13.5px] font-normal text-[#ECECED] hover:bg-white/[0.05] transition-colors cursor-pointer"
+                      className="group/project relative flex items-center justify-between px-2 h-7 rounded-ctrl text-sm font-normal text-fg-primary hover:bg-hover transition-colors cursor-pointer"
                     >
-                      <div className="flex items-center gap-2 min-w-0 pr-2">
+                      <div className="flex items-center gap-2 min-w-0 pr-1.5">
                         {React.createElement(getProjectIconComponent(project.icon), {
-                          className: "w-4 h-4 text-[#ECECED] stroke-[1.6] shrink-0",
+                          className: "w-3.5 h-3.5 text-fg-muted stroke-[1.6] shrink-0",
                         })}
-                        <span className="truncate">{project.name}</span>
+                        <span className="truncate text-xs">{project.name}</span>
                       </div>
 
                       {/* 右侧悬浮操作按钮组 */}
@@ -488,7 +510,7 @@ export function ProjectTree() {
                                 isProjectMenuOpen ? null : project.id
                               );
                             }}
-                            className="p-1 rounded text-[#8E8E93] hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
+                            className="p-1 rounded-ctrl text-fg-muted hover:text-fg-primary hover:bg-hover transition-colors cursor-pointer"
                             title="项目选项"
                           >
                             <MoreHorizontal className="w-3.5 h-3.5" />
@@ -500,7 +522,7 @@ export function ProjectTree() {
                               data-menu-container
                               onMouseDown={(e) => e.stopPropagation()}
                               onClick={(e) => e.stopPropagation()}
-                              className="absolute right-0 top-7 z-50 w-36 py-1 bg-[#1E1E20] border border-hairline rounded-lg shadow-xl text-xs space-y-0.5 animate-in fade-in zoom-in-95"
+                              className="absolute right-0 top-7 z-50 w-36 py-1 bg-elevated border border-strong rounded-card text-xs space-y-0.5"
                             >
                               <button
                                 type="button"
@@ -516,9 +538,9 @@ export function ProjectTree() {
                                     router.push(`/chat/${newSess.id}`);
                                   }
                                 }}
-                                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-[#ECECED] hover:bg-white/[0.06] text-left cursor-pointer"
+                                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-fg-primary hover:bg-hover text-left cursor-pointer"
                               >
-                                <Plus className="w-3.5 h-3.5 text-[#8E8E93]" />
+                                <Plus className="w-3.5 h-3.5 text-fg-muted" />
                                 <span>添加新对话</span>
                               </button>
                               <button
@@ -528,9 +550,9 @@ export function ProjectTree() {
                                   setEditingProjectModalTarget(project);
                                   setActiveProjectMenuId(null);
                                 }}
-                                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-[#ECECED] hover:bg-white/[0.06] text-left cursor-pointer"
+                                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-fg-primary hover:bg-hover text-left cursor-pointer"
                               >
-                                <Edit3 className="w-3.5 h-3.5 text-[#8E8E93]" />
+                                <Edit3 className="w-3.5 h-3.5 text-fg-muted" />
                                 <span>修改项目信息</span>
                               </button>
                               <button
@@ -548,9 +570,9 @@ export function ProjectTree() {
                                   }
                                   showArchiveToast("project", project.id, project.name);
                                 }}
-                                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-[#ECECED] hover:bg-white/[0.06] text-left cursor-pointer"
+                                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-fg-primary hover:bg-hover text-left cursor-pointer"
                               >
-                                <Archive className="w-3.5 h-3.5 text-[#8E8E93]" />
+                                <Archive className="w-3.5 h-3.5 text-fg-muted" />
                                 <span>归档项目</span>
                               </button>
                               <button
@@ -560,7 +582,7 @@ export function ProjectTree() {
                                   setActiveProjectMenuId(null);
                                   openDeleteProjectModal(project.id);
                                 }}
-                                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-accent-coral hover:bg-accent-coral/10 text-left cursor-pointer"
+                                className="w-full px-2.5 py-1.5 flex items-center gap-2 text-status-danger hover:bg-status-danger/10 text-left cursor-pointer"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                                 <span>删除项目</span>
@@ -583,7 +605,7 @@ export function ProjectTree() {
                               router.push(`/chat/${newSess.id}`);
                             }
                           }}
-                          className="p-1 rounded text-[#8E8E93] hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
+                          className="p-1 rounded-ctrl text-fg-muted hover:text-fg-primary hover:bg-hover transition-colors cursor-pointer"
                           title="在当前项目下添加新对话"
                         >
                           <SquarePen className="w-3.5 h-3.5" />
@@ -596,7 +618,7 @@ export function ProjectTree() {
                   {isExpanded && (
                     <div className="space-y-0.5 my-0.5">
                       {projectSessions.length === 0 ? (
-                        <div className="pl-7 py-1 text-[12px] text-codex-subtle">
+                        <div className="pl-6 py-1 text-2xs text-fg-muted">
                           暂无会话
                         </div>
                       ) : (
@@ -640,17 +662,17 @@ export function ProjectTree() {
 
       {/* 2. 对话分区（sticky 分组头 + 按时间自动分组 + 历史折叠） */}
       <div className="pt-2 group/dialog-header">
-        <div className="sticky top-0 z-10 bg-[#262628]/95 backdrop-blur-sm flex items-center justify-between px-2.5 h-7 text-[12px] font-medium text-[#7E7E82]">
+        <div className="sticky top-0 z-10 bg-panel/95 backdrop-blur-sm flex items-center justify-between px-2 h-7 text-2xs font-medium text-fg-muted">
           <button
             type="button"
             onClick={() => setIsRecentOpen(!isRecentOpen)}
-            className="flex items-center gap-1 hover:text-[#ECECED] transition-colors cursor-pointer"
+            className="flex items-center gap-1 hover:text-fg-primary transition-colors cursor-pointer"
           >
             <span>对话</span>
             <ChevronRight
-              className={`w-3.5 h-3.5 text-[#7E7E82] transition-all duration-150 ${
+              className={`w-3.5 h-3.5 text-fg-muted transition-all duration-150 ${
                 isRecentOpen
-                  ? "rotate-90 opacity-100 text-[#ECECED]"
+                  ? "rotate-90 opacity-100 text-fg-secondary"
                   : "opacity-0 group-hover/dialog-header:opacity-100"
               }`}
             />
@@ -670,7 +692,7 @@ export function ProjectTree() {
                 router.push(`/chat/${newSess.id}`);
               }
             }}
-            className="p-1 rounded text-[#8E8E93] hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer opacity-0 group-hover/dialog-header:opacity-100"
+            className="p-1 rounded-ctrl text-fg-muted hover:text-fg-primary hover:bg-hover transition-colors cursor-pointer opacity-0 group-hover/dialog-header:opacity-100"
             title="添加新对话"
           >
             <SquarePen className="w-3.5 h-3.5" />
@@ -678,9 +700,9 @@ export function ProjectTree() {
         </div>
 
         {isRecentOpen && (
-          <div className="space-y-2.5 mt-1 animate-in fade-in duration-150">
+          <div className="space-y-2.5 mt-1">
             {standaloneSessions.length === 0 ? (
-              <div className="pl-2.5 py-1 text-[12px] text-codex-subtle">
+              <div className="pl-2.5 py-1 text-2xs text-fg-muted">
                 暂无对话
               </div>
             ) : (
@@ -732,7 +754,7 @@ export function ProjectTree() {
                       if (!items || items.length === 0) return null;
                       return (
                         <div key={label} className="space-y-0.5">
-                          <div className="px-2.5 pt-1 pb-0.5 text-[10.5px] font-medium text-[#6B6B70] tracking-wide">
+                          <div className="px-2.5 pt-1 pb-0.5 text-2xs font-medium text-fg-muted tracking-wide">
                             {label}
                           </div>
                           {items.map((session) => (
@@ -773,7 +795,7 @@ export function ProjectTree() {
                       <button
                         type="button"
                         onClick={() => setShowAllStandalone((prev) => !prev)}
-                        className="w-full px-2.5 py-1.5 text-[11px] text-[#8E8E93] hover:text-white hover:bg-white/[0.04] rounded-lg transition-colors text-left cursor-pointer"
+                        className="w-full px-2.5 py-1.5 text-2xs text-fg-muted hover:text-fg-primary hover:bg-hover rounded-ctrl transition-colors text-left cursor-pointer"
                       >
                         {showAllStandalone
                           ? "收起更早历史"

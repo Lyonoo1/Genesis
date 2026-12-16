@@ -13,6 +13,7 @@ import {
   GitCompare,
   Bot,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useUIStore } from "@/stores/useUIStore";
 import { useWorkbenchStore, WorkbenchTab } from "@/stores/useWorkbenchStore";
 import { useCanvasStore } from "@/stores/useCanvasStore";
@@ -73,7 +74,12 @@ function getTabIcon(tab: WorkbenchTab) {
 }
 
 export function RightSidebar() {
-  const { isRightSidebarOpen, toggleRightSidebar } = useUIStore();
+  const { isRightSidebarOpen, toggleRightSidebar } = useUIStore(
+    useShallow((s) => ({
+      isRightSidebarOpen: s.isRightSidebarOpen,
+      toggleRightSidebar: s.toggleRightSidebar,
+    }))
+  );
   const {
     activeSessionId,
     tabs,
@@ -88,14 +94,45 @@ export function RightSidebar() {
     setIsMaximized,
     savedWidthBeforeMaximize,
     setSavedWidthBeforeMaximize,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      activeSessionId: s.activeSessionId,
+      tabs: s.tabs,
+      activeTabId: s.activeTabId,
+      setActiveTabId: s.setActiveTabId,
+      closeTab: s.closeTab,
+      openNewTab: s.openNewTab,
+      openFileInExplorer: s.openFileInExplorer,
+      reorderTabs: s.reorderTabs,
+      isFullscreen: s.isFullscreen,
+      isMaximized: s.isMaximized,
+      setIsMaximized: s.setIsMaximized,
+      savedWidthBeforeMaximize: s.savedWidthBeforeMaximize,
+      setSavedWidthBeforeMaximize: s.setSavedWidthBeforeMaximize,
+    }))
+  );
 
-  const { drawerWidth, customWidthPx, setCustomWidthPx, setDrawerWidth } = useCanvasStore();
+  const { drawerWidth, customWidthPx, setCustomWidthPx, setDrawerWidth } = useCanvasStore(
+    useShallow((s) => ({
+      drawerWidth: s.drawerWidth,
+      customWidthPx: s.customWidthPx,
+      setCustomWidthPx: s.setCustomWidthPx,
+      setDrawerWidth: s.setDrawerWidth,
+    }))
+  );
 
   const [isDragging, setIsDragging] = useState(false);
   const isDraggingRef = useRef(false);
   const dragStartXRef = useRef(0);
   const dragStartWidthRef = useRef(customWidthPx || 260);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
 
   // Tab 拖拽调整前后顺序状态
   const [draggedTabIndex, setDraggedTabIndex] = useState<number | null>(null);
@@ -179,6 +216,8 @@ export function RightSidebar() {
   // 左右拖拽拉伸 (支持中间对话框达到 400px 最小宽度时直接吸附最大化)
   const handleMouseDownResize = (e: React.MouseEvent) => {
     e.preventDefault();
+    // 若存在未清理的旧拖拽监听，先彻底释放防止监听器叠加泄漏
+    dragCleanupRef.current?.();
     if (drawerWidth !== "normal") {
       setDrawerWidth("normal");
     }
@@ -197,6 +236,9 @@ export function RightSidebar() {
       document.body.style.userSelect = "";
       window.removeEventListener("mousemove", handleMouseMove);
       window.removeEventListener("mouseup", handleMouseUp);
+      if (dragCleanupRef.current === cleanupDrag) {
+        dragCleanupRef.current = null;
+      }
     };
 
     const handleMouseMove = (moveEvent: MouseEvent) => {
@@ -230,6 +272,7 @@ export function RightSidebar() {
       cleanupDrag();
     };
 
+    dragCleanupRef.current = cleanupDrag;
     window.addEventListener("mousemove", handleMouseMove);
     window.addEventListener("mouseup", handleMouseUp);
   };

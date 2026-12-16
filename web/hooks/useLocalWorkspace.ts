@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import {
   getDirectoryHandle,
   saveDirectoryHandle,
@@ -12,6 +12,7 @@ import {
   WorkspaceFileNode,
 } from "@/lib/workspace/localWorkspaceManager";
 import { pickFolder } from "@/lib/workspace/pickFolder";
+import { isElectronDesktop } from "@/lib/env";
 import { useSessionStore } from "@/stores/useSessionStore";
 
 export type WorkspaceStatus =
@@ -20,6 +21,17 @@ export type WorkspaceStatus =
   | "NEED_PERMISSION" // 同一设备已缓存句柄，需轻点一次重新授权
   | "DISCONNECTED_DEVICE" // 换电脑或未关联本地目录
   | "LOADING";
+
+// 共享目录树缓存：供 CommandPaletteModal 与 SkillMentionDropdown 在 FileExplorerTabView 未挂载时检索本地文件树
+let cachedLocalFileTree: WorkspaceFileNode[] = [];
+
+export function getCachedLocalFileTree(): WorkspaceFileNode[] {
+  return cachedLocalFileTree;
+}
+
+export function setCachedLocalFileTree(tree: WorkspaceFileNode[]): void {
+  cachedLocalFileTree = Array.isArray(tree) ? tree : [];
+}
 
 export function useLocalWorkspace(projectId: string | null) {
   const [status, setStatus] = useState<WorkspaceStatus>("LOADING");
@@ -32,32 +44,84 @@ export function useLocalWorkspace(projectId: string | null) {
   const [isLoadingFile, setIsLoadingFile] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
 
-  // 1. 初始化检查当前设备 IndexedDB 状态
+  // 竞态防线：快速切换 projectId 时通过递增序列号丢弃过时异步响应
+  const checkSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const refreshDesktopTree = useCallback(
+    async (seq: number) => {
+      const activeSessionId = useSessionStore.getState().activeSessionId;
+      setIsScanning(true);
+      try {
+        const { fetchWorkspaceTreeApi } = await import("@/lib/api/workspace");
+        const res = await fetchWorkspaceTreeApi(activeSessionId, projectId);
+        if (!mountedRef.current || checkSeqRef.current !== seq) return;
+        if (res?.success && Array.isArray(res.tree)) {
+          setFileTree(res.tree);
+          setCachedLocalFileTree(res.tree);
+          if (res.name) {
+            setDirectoryName(res.name);
+          }
+        } else {
+          setFileTree([]);
+          setCachedLocalFileTree([]);
+        }
+      } catch (err) {
+        if (!mountedRef.current || checkSeqRef.current !== seq) return;
+        console.warn("[useLocalWorkspace] 桌面端刷新工作区目录树失败:", err);
+      } finally {
+        if (mountedRef.current && checkSeqRef.current === seq) {
+          setIsScanning(false);
+        }
+      }
+    },
+    [projectId]
+  );
+
+  // 1. 初始化检查当前设备状态（支持快速切换 projectId 竞态隔离）
   const checkStatus = useCallback(async () => {
     if (typeof window === "undefined") return;
 
-    const isDesktopEnv =
-      typeof window !== "undefined" &&
-      (Boolean((window as any).electronAPI?.isDesktop) ||
-        process.env.NEXT_PUBLIC_BASE_PATH === "");
+    const seq = ++checkSeqRef.current;
+    // 切换项目时立即重置旧项目活动文件预览，避免跨项目残留
+    setActiveFilePath("");
+    setActiveFileContent("");
+    setActiveFileSize("");
 
-    // 如果是桌面端环境，检查当前项目是否已有关联的物理路径
+    const isDesktopEnv = isElectronDesktop();
+
+    // 如果是真实 Electron 桌面端，检查当前项目是否已有关联的物理路径
     if (isDesktopEnv) {
       const proj = useSessionStore
         .getState()
         .projects.find((p) => p && p.id === projectId);
       const folderPath = proj?.folder_path;
       const folderName = proj?.folder_name || proj?.name;
+      setRootHandle(null);
       if (folderPath || folderName) {
         setDirectoryName(folderName || "本地项目");
         setStatus("CONNECTED");
+        await refreshDesktopTree(seq);
         return;
       }
+      setDirectoryName("");
+      setFileTree([]);
+      setCachedLocalFileTree([]);
       setStatus("DISCONNECTED_DEVICE");
       return;
     }
 
     if (!("showDirectoryPicker" in window)) {
+      setRootHandle(null);
+      setFileTree([]);
+      setCachedLocalFileTree([]);
       setStatus("UNSUPPORTED");
       return;
     }
@@ -67,11 +131,14 @@ export function useLocalWorkspace(projectId: string | null) {
     try {
       setStatus("LOADING");
       const handle = await getDirectoryHandle(targetKey);
+      if (!mountedRef.current || checkSeqRef.current !== seq) return;
+
       if (!handle) {
-        // 关键逻辑：换电脑或首次访问时，该设备上无对应 handle
         setStatus("DISCONNECTED_DEVICE");
         setRootHandle(null);
+        setDirectoryName("");
         setFileTree([]);
+        setCachedLocalFileTree([]);
         return;
       }
 
@@ -80,31 +147,41 @@ export function useLocalWorkspace(projectId: string | null) {
 
       // 查询权限状态（不触发弹窗）
       const hasPermission = await verifyPermission(handle, false);
+      if (!mountedRef.current || checkSeqRef.current !== seq) return;
+
       if (hasPermission) {
         setStatus("CONNECTED");
         setIsScanning(true);
         try {
           // 5秒超时保护，防止复杂工程或深层目录造成前端主线程无限期阻塞
+          let timeoutId: ReturnType<typeof setTimeout> | null = null;
           const treePromise = scanDirectory(handle);
-          const timeoutPromise = new Promise<WorkspaceFileNode[]>((resolve) =>
-            setTimeout(() => resolve([]), 5000)
-          );
+          const timeoutPromise = new Promise<WorkspaceFileNode[]>((resolve) => {
+            timeoutId = setTimeout(() => resolve([]), 5000);
+          });
           const tree = await Promise.race([treePromise, timeoutPromise]);
+          if (timeoutId) clearTimeout(timeoutId);
+          if (!mountedRef.current || checkSeqRef.current !== seq) return;
           setFileTree(tree);
+          setCachedLocalFileTree(tree);
         } catch (scanErr) {
+          if (!mountedRef.current || checkSeqRef.current !== seq) return;
           console.warn("扫描本地工作区失败:", scanErr);
         } finally {
-          setIsScanning(false);
+          if (mountedRef.current && checkSeqRef.current === seq) {
+            setIsScanning(false);
+          }
         }
       } else {
         // 同一设备：句柄存在但浏览器需要用户点击确认唤醒
         setStatus("NEED_PERMISSION");
       }
     } catch (err) {
+      if (!mountedRef.current || checkSeqRef.current !== seq) return;
       console.warn("检查本地工作区状态异常:", err);
       setStatus("DISCONNECTED_DEVICE");
     }
-  }, [projectId]);
+  }, [projectId, refreshDesktopTree]);
 
   useEffect(() => {
     checkStatus();
@@ -116,8 +193,10 @@ export function useLocalWorkspace(projectId: string | null) {
       const res = await pickFolder();
       if (!res) return null;
 
+      const seq = ++checkSeqRef.current;
+
       if (res.path && projectId) {
-        useSessionStore.getState().updateProject(projectId, {
+        await useSessionStore.getState().updateProject(projectId, {
           folder_name: res.name,
           folder_path: res.path,
         });
@@ -126,6 +205,7 @@ export function useLocalWorkspace(projectId: string | null) {
       if (res.handle) {
         const targetKey = projectId || "genesis-default-workspace";
         await saveDirectoryHandle(targetKey, res.handle);
+        if (!mountedRef.current || checkSeqRef.current !== seq) return res.handle;
 
         setRootHandle(res.handle);
         setDirectoryName(res.name);
@@ -135,19 +215,26 @@ export function useLocalWorkspace(projectId: string | null) {
         let tree: WorkspaceFileNode[] = [];
         try {
           tree = await scanDirectory(res.handle);
-          setFileTree(tree);
+          if (mountedRef.current && checkSeqRef.current === seq) {
+            setFileTree(tree);
+            setCachedLocalFileTree(tree);
+          }
         } finally {
-          setIsScanning(false);
+          if (mountedRef.current && checkSeqRef.current === seq) {
+            setIsScanning(false);
+          }
         }
 
         const firstFile = findFirstFile(tree);
-        if (firstFile) {
+        if (firstFile && mountedRef.current && checkSeqRef.current === seq) {
           selectFile(firstFile.path, res.handle);
         }
         return res.handle;
       } else if (res.path) {
+        if (!mountedRef.current || checkSeqRef.current !== seq) return null;
         setDirectoryName(res.name);
         setStatus("CONNECTED");
+        await refreshDesktopTree(seq);
         if (typeof window !== "undefined") {
           window.dispatchEvent(new CustomEvent("genesis:workspace-refresh"));
         }
@@ -155,8 +242,12 @@ export function useLocalWorkspace(projectId: string | null) {
       }
 
       return null;
-    } catch (err: any) {
-      if (err?.name !== "AbortError") {
+    } catch (err: unknown) {
+      const errName =
+        err && typeof err === "object" && "name" in err
+          ? String((err as { name?: unknown }).name)
+          : "";
+      if (errName !== "AbortError") {
         console.error("关联本地文件夹失败:", err);
       }
       return null;
@@ -170,24 +261,35 @@ export function useLocalWorkspace(projectId: string | null) {
       return !!handle;
     }
 
+    const seq = ++checkSeqRef.current;
+
     try {
       const granted = await verifyPermission(rootHandle, true);
+      if (!mountedRef.current || checkSeqRef.current !== seq) return granted;
+
       if (granted) {
         setStatus("CONNECTED");
         setIsScanning(true);
         let tree: WorkspaceFileNode[] = [];
         try {
           tree = await scanDirectory(rootHandle);
-          setFileTree(tree);
+          if (mountedRef.current && checkSeqRef.current === seq) {
+            setFileTree(tree);
+            setCachedLocalFileTree(tree);
+          }
         } finally {
-          setIsScanning(false);
+          if (mountedRef.current && checkSeqRef.current === seq) {
+            setIsScanning(false);
+          }
         }
 
-        if (activeFilePath) {
-          selectFile(activeFilePath, rootHandle);
-        } else {
-          const first = findFirstFile(tree);
-          if (first) selectFile(first.path, rootHandle);
+        if (mountedRef.current && checkSeqRef.current === seq) {
+          if (activeFilePath) {
+            selectFile(activeFilePath, rootHandle);
+          } else {
+            const first = findFirstFile(tree);
+            if (first) selectFile(first.path, rootHandle);
+          }
         }
         return true;
       }
@@ -198,17 +300,29 @@ export function useLocalWorkspace(projectId: string | null) {
     }
   };
 
-  // 4. 断开与当前设备的本地绑定
+  // 4. 断开与当前设备的本地绑定（兼容 Web IndexedDB 与 Electron 桌面端项目路径）
   const disconnect = async () => {
+    checkSeqRef.current += 1;
     const targetKey = projectId || "genesis-default-workspace";
-    await removeDirectoryHandle(targetKey);
+    if (!isElectronDesktop()) {
+      await removeDirectoryHandle(targetKey);
+    } else if (projectId) {
+      await useSessionStore.getState().updateProject(projectId, {
+        folder_name: "",
+        folder_path: "",
+      });
+    }
     setRootHandle(null);
     setDirectoryName("");
     setFileTree([]);
+    setCachedLocalFileTree([]);
     setActiveFilePath("");
     setActiveFileContent("");
     setActiveFileSize("");
     setStatus("DISCONNECTED_DEVICE");
+    if (isElectronDesktop() && typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("genesis:workspace-refresh"));
+    }
   };
 
   // 5. 选中并读取指定文件
@@ -265,17 +379,27 @@ export function useLocalWorkspace(projectId: string | null) {
     }
   };
 
-  // 7. 刷新目录树
+  // 7. 刷新目录树（双端支持：Web 端重扫句柄，桌面端重新拉取本地 API 树）
   const refreshTree = useCallback(async () => {
+    const seq = ++checkSeqRef.current;
+    if (isElectronDesktop()) {
+      await refreshDesktopTree(seq);
+      return;
+    }
     if (!rootHandle) return;
     setIsScanning(true);
     try {
       const tree = await scanDirectory(rootHandle);
-      setFileTree(tree);
+      if (mountedRef.current && checkSeqRef.current === seq) {
+        setFileTree(tree);
+        setCachedLocalFileTree(tree);
+      }
     } finally {
-      setIsScanning(false);
+      if (mountedRef.current && checkSeqRef.current === seq) {
+        setIsScanning(false);
+      }
     }
-  }, [rootHandle]);
+  }, [rootHandle, refreshDesktopTree]);
 
   // 8. 监听全局工作区变更事件 (例如 Agent 执行了删除或写入文件)
   useEffect(() => {

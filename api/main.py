@@ -4,6 +4,7 @@ from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
 from pathlib import Path
+from typing import Optional
 import os
 import sys
 
@@ -43,6 +44,10 @@ async def lifespan(app: FastAPI):
     TerminalManager.get_instance().cleanup_all()
     from services.multi_agent_mesh import multi_agent_mesh
     multi_agent_mesh.cleanup_all()
+    from services.workspace_tool_executor import WorkspaceToolExecutor
+    WorkspaceToolExecutor.cleanup_all()
+    from services.llm_adapter import llm_adapter
+    await llm_adapter.aclose()
 
 
 is_dev = settings.ENVIRONMENT == "development"
@@ -72,33 +77,43 @@ app.include_router(preview_router)
 app.include_router(workspace_router, prefix="/api")
 app.include_router(permission_rules_router, prefix="/api")
 
-# 仅开发环境允许通过 Web 查看和执行任意 SQL
-if is_dev:
+# 仅开发环境且显式开启 ENABLE_DB_VIEWER 时挂载 /db 控制台
+if is_dev and settings.ENABLE_DB_VIEWER:
     app.include_router(db_viewer_router)
 
 
-# CORS 配置 (允许本地开发、服务器 IP 以及 petpalapp.cn 域名与任意子域)
-origins = [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    "http://124.221.147.57",
-    "https://124.221.147.57",
-    "http://petpalapp.cn",
-    "https://petpalapp.cn",
-    "http://www.petpalapp.cn",
-    "https://www.petpalapp.cn",
-]
-if settings.FRONTEND_URL and settings.FRONTEND_URL not in origins:
-    origins.append(settings.FRONTEND_URL)
+# CORS 配置：基于 ALLOWED_ORIGINS 精确白名单，彻底移除硬编码公网 IP/域名正则
+origins: list[str] = []
+if settings.ALLOWED_ORIGINS:
+    for item in settings.ALLOWED_ORIGINS.split(","):
+        cleaned = item.strip().rstrip("/")
+        if cleaned and cleaned not in origins:
+            origins.append(cleaned)
+if settings.FRONTEND_URL:
+    cleaned_fe = settings.FRONTEND_URL.strip().rstrip("/")
+    if cleaned_fe and cleaned_fe not in origins:
+        origins.append(cleaned_fe)
+if is_dev or settings.STANDALONE_MODE:
+    for local_origin in ("http://localhost:3000", "http://127.0.0.1:3000"):
+        if local_origin not in origins:
+            origins.append(local_origin)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=origins,
-    allow_origin_regex=r"^https?://([a-zA-Z0-9-]+\.)*petpalapp\.cn(:\d+)?$|^https?://124\.221\.147\.57(:\d+)?$|^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+cors_kwargs = {
+    "allow_origins": origins,
+    "allow_credentials": True,
+    "allow_methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    "allow_headers": [
+        "Authorization",
+        "Content-Type",
+        "X-Genesis-IPC-Secret",
+        "X-Requested-With",
+        "Accept",
+    ],
+}
+if is_dev or settings.STANDALONE_MODE:
+    cors_kwargs["allow_origin_regex"] = r"^http://(localhost|127\.0\.0\.1)(:\d+)?$"
+
+app.add_middleware(CORSMiddleware, **cors_kwargs)
 
 
 # 全局业务异常拦截器
@@ -167,6 +182,7 @@ def _start_parent_watchdog():
     except ValueError:
         return
 
+    import signal
     import threading
     import time
 
@@ -189,6 +205,22 @@ def _start_parent_watchdog():
                     os.kill(parent_pid, 0)
             except Exception:
                 break
+
+        # 优先触发优雅退出（让 FastAPI lifespan 清理 PTY / 后台进程与 SQLite WAL），超时 3s 后保底硬退
+        try:
+            if sys.platform != "win32":
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(3.0)
+            else:
+                from services.terminal_manager import TerminalManager
+                from services.multi_agent_mesh import multi_agent_mesh
+                from services.workspace_tool_executor import WorkspaceToolExecutor
+
+                TerminalManager.get_instance().cleanup_all()
+                multi_agent_mesh.cleanup_all()
+                WorkspaceToolExecutor.cleanup_all()
+        except Exception:
+            pass
         os._exit(0)
 
     t = threading.Thread(target=watchdog, daemon=True, name="ParentWatchdog")
@@ -213,27 +245,49 @@ if web_dist.exists() and (web_dist / "_next").exists():
     app.mount("/_next", StaticFiles(directory=str(web_dist / "_next")), name="next_assets")
 
 
+def _safe_dist_file(dist_resolved: Path, candidate: Path) -> Optional[Path]:
+    """确保静态文件严格位于 dist 目录内，阻断路径穿越与 symlink 逃逸"""
+    try:
+        resolved = candidate.resolve()
+        if resolved.is_relative_to(dist_resolved) and resolved.is_file():
+            return resolved
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 @app.get("/{full_path:path}", include_in_schema=False)
 async def serve_spa(full_path: str):
     if full_path.startswith(("api", "docs", "redoc", "openapi.json", "preview", "db")):
         raise HTTPException(status_code=404, detail="Not Found")
-    dist = get_web_dist_path()
-    if not (dist.exists() and (dist / "index.html").exists()):
+    dist = get_web_dist_path().resolve()
+    index_file = _safe_dist_file(dist, dist / "index.html")
+    if not index_file:
         raise HTTPException(status_code=404, detail="Frontend static dist not found")
-    target = dist / full_path
-    if target.is_file():
-        return FileResponse(target)
-    html_target = dist / f"{full_path}.html"
-    if html_target.is_file():
-        return FileResponse(html_target)
-    index_target = dist / full_path / "index.html"
-    if index_target.is_file():
-        return FileResponse(index_target)
-    if full_path.startswith("chat/"):
-        chat_default = dist / "chat" / "default.html"
-        if chat_default.is_file():
-            return FileResponse(chat_default)
-    return FileResponse(dist / "index.html")
+
+    if full_path:
+        # 阻断路径穿越段与空字节
+        if "\x00" in full_path or ".." in Path(full_path).parts:
+            raise HTTPException(status_code=403, detail="Forbidden path")
+
+        target = _safe_dist_file(dist, dist / full_path)
+        if target:
+            return FileResponse(target)
+
+        html_target = _safe_dist_file(dist, dist / f"{full_path}.html")
+        if html_target:
+            return FileResponse(html_target)
+
+        index_target = _safe_dist_file(dist, dist / full_path / "index.html")
+        if index_target:
+            return FileResponse(index_target)
+
+        if full_path.startswith("chat/"):
+            chat_default = _safe_dist_file(dist, dist / "chat" / "default.html")
+            if chat_default:
+                return FileResponse(chat_default)
+
+    return FileResponse(index_file)
 
 
 if __name__ == "__main__":
@@ -241,11 +295,11 @@ if __name__ == "__main__":
 
     is_frozen = getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS")
     if is_frozen:
-        uvicorn.run(app, host="0.0.0.0", port=settings.PORT, reload=False)
+        uvicorn.run(app, host="127.0.0.1", port=settings.PORT, reload=False)
     else:
         uvicorn.run(
             "main:app",
-            host="0.0.0.0",
+            host=settings.HOST,
             port=settings.PORT,
             reload=(settings.ENVIRONMENT == "development"),
         )

@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
 import React from "react";
 import { ConfirmationDock } from "../ConfirmationDock";
 import { useConfirmationStore } from "../store/useConfirmationStore";
+import { useSettingsStore } from "@/stores/useSettingsStore";
 import * as transport from "../engine/transport";
 import type { ConfirmationRequestEvent } from "../types/protocol";
 
@@ -14,10 +15,11 @@ describe("P2-4 批量审批与并发聚合视图", () => {
   beforeEach(() => {
     useConfirmationStore.getState().resetStore();
     useConfirmationStore.getState().setStyle("codex_desktop");
+    useSettingsStore.getState().setTheme("dark");
     vi.restoreAllMocks();
   });
 
-  it("Approve all 跳过 high 风险条目并自动跳到该高危项，风格热切换后保留决议与页码", async () => {
+  it("Approve all 跳过 high 风险条目并自动跳到该高危项，最小化与主题切换后保留决议与页码", async () => {
     const submitSpy = vi
       .spyOn(transport, "submitConfirmation")
       .mockResolvedValue({ success: true });
@@ -56,7 +58,13 @@ describe("P2-4 批量审批与并发聚合视图", () => {
     useConfirmationStore.getState().enqueue(batchReq);
     render(<ConfirmationDock sessionId="sess_b1" />);
 
-    expect(screen.getByTestId("charcoal-batch-tabs")).toBeTruthy();
+    expect(screen.getByTestId("ide-batch-tabs")).toBeTruthy();
+    // 批量模式不渲染与提交逻辑冲突的单条写回输入框
+    expect(
+      screen
+        .getByTestId("confirmation-dock")
+        .querySelector('[data-cf-field="writein"]')
+    ).toBeNull();
     const approveAllBtn = screen.getByRole("button", {
       name: /Approve all \(2\)，1 项需单独确认/,
     });
@@ -76,13 +84,14 @@ describe("P2-4 批量审批与并发聚合视图", () => {
     });
     expect(entryAfterAll.draft.batchDecisions?.i2).toBeUndefined();
 
-    // 热切换风格 Charcoal -> Parchment -> Material，决议与页码应 100% 保留
-    fireEvent.click(screen.getByLabelText("切换气泡风格"));
-    expect(screen.getByTestId("parchment-batch-nav")).toBeTruthy();
-    expect(screen.getByText("执行危险重置 git reset --hard")).toBeTruthy();
-
-    fireEvent.click(screen.getByLabelText("切换气泡风格"));
-    expect(screen.getByTestId("material-batch-stepper")).toBeTruthy();
+    // 切换深浅主题 + 最小化再展开后，决议与页码应 100% 保留
+    act(() => {
+      useSettingsStore.getState().setTheme("light");
+    });
+    fireEvent.click(screen.getByLabelText("最小化确认卡片"));
+    expect(screen.getByTestId("cf-minimized-bar")).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("展开确认卡片"));
+    expect(screen.getByTestId("ide-batch-tabs")).toBeTruthy();
     expect(screen.getByText("执行危险重置 git reset --hard")).toBeTruthy();
 
     // 单独拒绝高危项后，出现「提交全部 (3)」按钮并提交
@@ -147,7 +156,8 @@ describe("P2-4 批量审批与并发聚合视图", () => {
     useConfirmationStore.getState().enqueue(req2);
 
     render(<ConfirmationDock sessionId="sess_ag" />);
-    expect(screen.getByTestId("charcoal-batch-tabs")).toBeTruthy();
+    expect(screen.getByTestId("ide-batch-tabs")).toBeTruthy();
+    expect(screen.getByTestId("cf-subagent-badge")).toBeTruthy();
     expect(screen.getByText(/子代理 · sub00001/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /Approve all \(2\)/ }));

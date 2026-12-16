@@ -291,11 +291,29 @@ print(json.dumps({"formatted": True, "text": data.get("text", "").strip()}))
 """,
             )
 
-        # 2. 安装技能 POST /api/skills/install
+        # 2. 安装技能 POST /api/skills/install（禁止本地绝对路径，须传合法相对对象键）
+        with open(zip_path, "rb") as zf_bytes:
+            zip_payload_bytes = zf_bytes.read()
+
+        class _MockBucket:
+            def download(self, key: str) -> bytes:
+                assert key == "skills/code-formatter/1.0.0.zip"
+                return zip_payload_bytes
+
+        class _MockStorage:
+            def from_(self, bucket: str):
+                assert bucket == "skills"
+                return _MockBucket()
+
+        class _MockSupabase:
+            storage = _MockStorage()
+
+        from unittest.mock import patch
+
         install_payload = {
             "name": "code-formatter",
             "version": "1.0.0",
-            "storage_path": zip_path,
+            "storage_path": "skills/code-formatter/1.0.0.zip",
             "manifest": {
                 "name": "code-formatter",
                 "version": "1.0.0",
@@ -308,46 +326,47 @@ print(json.dumps({"formatted": True, "text": data.get("text", "").strip()}))
             },
             "auto_trigger": True,
         }
-        res = client.post("/api/skills/install", json=install_payload)
-        assert res.status_code == 201
-        data = res.json()
-        skill_id = data["id"]
-        assert data["name"] == "code-formatter"
-        assert data["auto_trigger"] is True
+        with patch("services.skill_engine.get_supabase_client", return_value=_MockSupabase()):
+            res = client.post("/api/skills/install", json=install_payload)
+            assert res.status_code == 201
+            data = res.json()
+            skill_id = data["id"]
+            assert data["name"] == "code-formatter"
+            assert data["auto_trigger"] is True
 
-        # 重复安装应报错
-        res_dup = client.post("/api/skills/install", json=install_payload)
-        assert res_dup.status_code == 400 or res_dup.status_code == 422
-        assert "已安装同名技能" in res_dup.json()["error"]["message"]
+            # 重复安装应报错
+            res_dup = client.post("/api/skills/install", json=install_payload)
+            assert res_dup.status_code == 400 or res_dup.status_code == 422
+            assert "已安装同名技能" in res_dup.json()["error"]["message"]
 
-        # 3. 列表查询 GET /api/skills
-        res_list = client.get("/api/skills")
-        assert res_list.status_code == 200
-        assert len(res_list.json()) == 1
+            # 3. 列表查询 GET /api/skills
+            res_list = client.get("/api/skills")
+            assert res_list.status_code == 200
+            assert len(res_list.json()) == 1
 
-        # 4. 详情查询 GET /api/skills/{id}
-        res_get = client.get(f"/api/skills/{skill_id}")
-        assert res_get.status_code == 200
-        assert res_get.json()["name"] == "code-formatter"
+            # 4. 详情查询 GET /api/skills/{id}
+            res_get = client.get(f"/api/skills/{skill_id}")
+            assert res_get.status_code == 200
+            assert res_get.json()["name"] == "code-formatter"
 
-        # 5. 切换自动感知开关 PUT /api/skills/{id}/auto-trigger
-        res_toggle = client.put(
-            f"/api/skills/{skill_id}/auto-trigger", json={"auto_trigger": False}
-        )
-        assert res_toggle.status_code == 200
-        assert res_toggle.json()["auto_trigger"] is False
+            # 5. 切换自动感知开关 PUT /api/skills/{id}/auto-trigger
+            res_toggle = client.put(
+                f"/api/skills/{skill_id}/auto-trigger", json={"auto_trigger": False}
+            )
+            assert res_toggle.status_code == 200
+            assert res_toggle.json()["auto_trigger"] is False
 
-        # 6. 沙箱执行 POST /api/skills/{id}/execute
-        res_exec = client.post(
-            f"/api/skills/{skill_id}/execute",
-            json={"arguments": {"text": "   hello world   "}, "timeout": 10},
-        )
-        assert res_exec.status_code == 200
-        exec_data = res_exec.json()
-        assert exec_data["is_error"] is False
-        assert exec_data["result"]["formatted"] is True
-        assert exec_data["result"]["text"] == "hello world"
-        assert exec_data["latency_ms"] is not None
+            # 6. 沙箱执行 POST /api/skills/{id}/execute
+            res_exec = client.post(
+                f"/api/skills/{skill_id}/execute",
+                json={"arguments": {"text": "   hello world   "}, "timeout": 10},
+            )
+            assert res_exec.status_code == 200
+            exec_data = res_exec.json()
+            assert exec_data["is_error"] is False
+            assert exec_data["result"]["formatted"] is True
+            assert exec_data["result"]["text"] == "hello world"
+            assert exec_data["latency_ms"] is not None
 
         # 7. 卸载技能 DELETE /api/skills/{id}
         res_del = client.delete(f"/api/skills/{skill_id}")

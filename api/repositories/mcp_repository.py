@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from typing import Any, Optional
 from uuid import UUID
 import uuid
@@ -10,9 +12,31 @@ from core.sqlite_db import (
     db_get_mcp_connection_by_id,
     db_get_mcp_connection_by_name,
     db_create_mcp_connection,
+    db_bulk_upsert_mcp_connections,
     db_update_mcp_connection,
     db_delete_mcp_connection,
+    run_db,
 )
+
+logger = logging.getLogger("genesis.repo.mcp")
+
+
+def _to_supabase_mcp_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """仅保留与 PG mcp_connections 表对齐的标准列，避免未知列写入报错"""
+    allowed_keys = (
+        "id",
+        "user_id",
+        "name",
+        "connection_type",
+        "connection_config",
+        "tools",
+        "enabled",
+        "status",
+        "error_message",
+        "created_at",
+        "updated_at",
+    )
+    return {k: payload[k] for k in allowed_keys if k in payload}
 
 
 class McpRepository:
@@ -26,76 +50,75 @@ class McpRepository:
         if self._client is None and settings.has_active_supabase:
             try:
                 from core.database import get_supabase_client
+
                 self._client = get_supabase_client()
             except Exception:
+                logger.warning("初始化 Supabase 客户端失败，已降级本地 SQLite", exc_info=True)
                 self._client = None
         return self._client
 
     async def list_by_user(self, user_id: str) -> list[dict[str, Any]]:
         """获取用户已配置的全部 MCP Server 连接节点"""
-        nodes = db_list_mcp_connections(str(user_id))
+        nodes = await run_db(db_list_mcp_connections, str(user_id))
         if nodes:
             return nodes
 
         if self.client:
             try:
-                res = (
-                    self.client.table("mcp_connections")
+                res = await asyncio.to_thread(
+                    lambda: self.client.table("mcp_connections")
                     .select("*")
                     .eq("user_id", str(user_id))
                     .order("created_at", desc=False)
                     .execute()
                 )
                 if res.data:
-                    for n in res.data:
-                        db_create_mcp_connection(n)
-                    return res.data
+                    await run_db(db_bulk_upsert_mcp_connections, res.data)
+                    return await run_db(db_list_mcp_connections, str(user_id))
             except Exception:
-                pass
+                logger.warning("同步云端 MCP 节点列表失败，返回本地结果", exc_info=True)
         return nodes
 
     async def get_by_id(self, user_id: str, server_id: UUID) -> Optional[dict[str, Any]]:
         """根据 ID 查询用户所属的 MCP Server"""
-        node = db_get_mcp_connection_by_id(str(user_id), str(server_id))
+        node = await run_db(db_get_mcp_connection_by_id, str(user_id), str(server_id))
         if node:
             return node
 
         if self.client:
             try:
-                res = (
-                    self.client.table("mcp_connections")
+                res = await asyncio.to_thread(
+                    lambda: self.client.table("mcp_connections")
                     .select("*")
                     .eq("id", str(server_id))
                     .eq("user_id", str(user_id))
                     .execute()
                 )
                 if res.data:
-                    db_create_mcp_connection(res.data[0])
-                    return res.data[0]
+                    return await run_db(db_create_mcp_connection, res.data[0])
             except Exception:
-                pass
+                logger.warning("查询云端 MCP 节点 [%s] 失败", server_id, exc_info=True)
         return None
 
     async def get_by_name(self, user_id: str, name: str) -> Optional[dict[str, Any]]:
         """根据名称查询节点"""
-        node = db_get_mcp_connection_by_name(str(user_id), name)
+        node = await run_db(db_get_mcp_connection_by_name, str(user_id), name)
         if node:
             return node
 
         if self.client:
             try:
-                res = (
-                    self.client.table("mcp_connections")
+                res = await asyncio.to_thread(
+                    lambda: self.client.table("mcp_connections")
                     .select("*")
                     .eq("name", name)
                     .eq("user_id", str(user_id))
                     .execute()
                 )
                 if res.data:
-                    db_create_mcp_connection(res.data[0])
-                    return res.data[0]
+                    return await run_db(db_create_mcp_connection, res.data[0])
             except Exception:
-                pass
+                logger.warning("按名称查询云端 MCP 节点 [%s] 失败", name, exc_info=True)
         return None
 
     async def create(
@@ -124,20 +147,22 @@ class McpRepository:
             "user_id": str(user_id),
             "name": server_in.name,
             "connection_type": server_in.connection_type,
-            "config": config,
             "connection_config": config,
             "tools": tools or [],
             "status": "connected" if tools else "disconnected",
             "enabled": server_in.enabled,
         }
 
-        saved = db_create_mcp_connection(payload)
+        saved = await run_db(db_create_mcp_connection, payload)
 
         if self.client:
             try:
-                self.client.table("mcp_connections").insert(payload).execute()
+                pg_payload = _to_supabase_mcp_payload(saved)
+                await asyncio.to_thread(
+                    lambda: self.client.table("mcp_connections").insert(pg_payload).execute()
+                )
             except Exception:
-                pass
+                logger.warning("同步新建 MCP 节点 [%s] 至云端失败", sid, exc_info=True)
 
         return saved
 
@@ -163,7 +188,6 @@ class McpRepository:
             update_payload["name"] = update_in.name
 
         if update_in.connection_config is not None:
-            update_payload["config"] = update_in.connection_config
             update_payload["connection_config"] = update_in.connection_config
 
         if update_in.enabled is not None:
@@ -172,15 +196,22 @@ class McpRepository:
         if not update_payload:
             return current
 
-        updated = db_update_mcp_connection(str(user_id), str(server_id), update_payload)
+        updated = await run_db(
+            db_update_mcp_connection, str(user_id), str(server_id), update_payload
+        )
 
         if self.client:
             try:
-                self.client.table("mcp_connections").update(update_payload).eq(
-                    "id", str(server_id)
-                ).eq("user_id", str(user_id)).execute()
+                pg_update = _to_supabase_mcp_payload(update_payload)
+                await asyncio.to_thread(
+                    lambda: self.client.table("mcp_connections")
+                    .update(pg_update)
+                    .eq("id", str(server_id))
+                    .eq("user_id", str(user_id))
+                    .execute()
+                )
             except Exception:
-                pass
+                logger.warning("同步更新 MCP 节点 [%s] 至云端失败", server_id, exc_info=True)
 
         return updated or current
 
@@ -188,17 +219,24 @@ class McpRepository:
         self, user_id: str, server_id: UUID, tools: list[dict[str, Any]]
     ) -> dict[str, Any]:
         """更新探测到的工具列表清单"""
-        updated = db_update_mcp_connection(
-            str(user_id), str(server_id), {"tools": tools, "status": "connected"}
+        updated = await run_db(
+            db_update_mcp_connection,
+            str(user_id),
+            str(server_id),
+            {"tools": tools, "status": "connected"},
         )
 
         if self.client:
             try:
-                self.client.table("mcp_connections").update(
-                    {"tools": tools, "status": "connected"}
-                ).eq("id", str(server_id)).eq("user_id", str(user_id)).execute()
+                await asyncio.to_thread(
+                    lambda: self.client.table("mcp_connections")
+                    .update({"tools": tools, "status": "connected"})
+                    .eq("id", str(server_id))
+                    .eq("user_id", str(user_id))
+                    .execute()
+                )
             except Exception:
-                pass
+                logger.warning("同步 MCP 工具清单 [%s] 至云端失败", server_id, exc_info=True)
 
         if not updated:
             raise AppException(
@@ -243,14 +281,19 @@ class McpRepository:
                 message="指定的 MCP 节点不存在",
             )
 
-        db_delete_mcp_connection(str(user_id), str(server_id))
+        await run_db(db_delete_mcp_connection, str(user_id), str(server_id))
 
         if self.client:
             try:
-                self.client.table("mcp_connections").delete().eq(
-                    "id", str(server_id)
-                ).eq("user_id", str(user_id)).execute()
+                await asyncio.to_thread(
+                    lambda: self.client.table("mcp_connections")
+                    .delete()
+                    .eq("id", str(server_id))
+                    .eq("user_id", str(user_id))
+                    .execute()
+                )
             except Exception:
-                pass
+                logger.warning("同步删除云端 MCP 节点 [%s] 失败", server_id, exc_info=True)
 
         return True
+

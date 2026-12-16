@@ -3,6 +3,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, fireEvent, cleanup, act } from "@testing-library/react";
 import { ConfirmationDock } from "../ConfirmationDock";
 import { useConfirmationStore } from "../store/useConfirmationStore";
+import { useSettingsStore } from "@/stores/useSettingsStore";
 import type { ConfirmationRequestEvent } from "../types/protocol";
 
 vi.mock("../engine/transport", () => ({
@@ -11,7 +12,9 @@ vi.mock("../engine/transport", () => ({
   clearSessionGrants: vi.fn().mockResolvedValue(undefined),
 }));
 
-function makeLongDiffApproval(): ConfirmationRequestEvent {
+function makeLongDiffApproval(
+  overrides: Partial<ConfirmationRequestEvent> = {}
+): ConfirmationRequestEvent {
   const lines = [
     "--- a/src/server.ts",
     "+++ b/src/server.ts",
@@ -30,8 +33,8 @@ function makeLongDiffApproval(): ConfirmationRequestEvent {
   ].join("\n");
 
   return {
-    request_id: "cf_swap_diff",
-    session_id: "sess_swap",
+    request_id: "cf_ide_diff",
+    session_id: "sess_ide",
     kind: "tool_approval",
     dismissible: true,
     allow_chat_override: true,
@@ -56,13 +59,14 @@ function makeLongDiffApproval(): ConfirmationRequestEvent {
         custom_input: { enabled: true, mode: "override" },
       },
     ],
+    ...overrides,
   };
 }
 
 function makeFormEvent(): ConfirmationRequestEvent {
   return {
-    request_id: "cf_swap_form",
-    session_id: "sess_swap",
+    request_id: "cf_ide_form",
+    session_id: "sess_ide",
     kind: "parameter_form",
     dismissible: true,
     allow_chat_override: true,
@@ -92,98 +96,79 @@ function makeFormEvent(): ConfirmationRequestEvent {
   };
 }
 
-describe("三套独立风格热切换：100% 保留草稿、展开态、表单值与输入框焦点", () => {
+describe("统一原生 IDEConfirmationCard：双主题、审阅折叠、表单校验、最小化与子代理槽位", () => {
   beforeEach(() => {
     useConfirmationStore.getState().resetStore();
     useConfirmationStore.setState({ style: "codex_desktop", hydrated: true });
+    useSettingsStore.getState().setTheme("dark");
   });
 
   afterEach(() => {
     cleanup();
   });
 
-  it("在 Charcoal -> Parchment -> Material 之间通过右上角热切换按钮循环切换，保留代码展开态、写回文本与输入框焦点", () => {
+  it("默认 8 行折叠可展开/收起，切深浅主题完整保留展开态、写回草稿与输入框焦点，且不再渲染异构皮肤切换钮", () => {
     useConfirmationStore.getState().enqueue(makeLongDiffApproval());
-    const { getByTestId, getByText, getByLabelText } = render(
-      <ConfirmationDock sessionId="sess_swap" agentName="Genesis" />
+    const { getByTestId, getByText, queryByLabelText } = render(
+      <ConfirmationDock sessionId="sess_ide" agentName="Genesis" />
     );
 
-    // 1. 初始为 Charcoal：存在「等待审批」与默认 8 行折叠后的「展开审阅」
-    expect(getByTestId("confirmation-dock").getAttribute("data-confirm-style")).toBe(
-      "codex_desktop"
-    );
+    expect(queryByLabelText("切换气泡风格")).toBeNull();
     expect(getByText("等待审批")).toBeTruthy();
+
     fireEvent.click(getByText("展开审阅"));
     expect(getByText("收起审阅")).toBeTruthy();
 
-    // 在 write-in 输入框中输入文本并保持焦点
-    const inputCharcoal = getByTestId("confirmation-dock").querySelector<HTMLInputElement>(
+    const input = getByTestId("confirmation-dock").querySelector<HTMLInputElement>(
       '[data-cf-field="writein"]'
     )!;
     act(() => {
-      inputCharcoal.focus();
+      input.focus();
     });
-    fireEvent.change(inputCharcoal, { target: { value: "保留默认端口 3000" } });
-    expect(document.activeElement).toBe(inputCharcoal);
+    fireEvent.change(input, { target: { value: "保留默认端口 3000" } });
+    expect(document.activeElement).toBe(input);
 
-    // 2. 点击右上角极简热切换按钮 -> 切到 Parchment（claude_desktop）
-    fireEvent.click(getByLabelText("切换气泡风格"));
-    expect(getByTestId("confirmation-dock").getAttribute("data-confirm-style")).toBe(
-      "claude_desktop"
-    );
-    expect(getByText("✳")).toBeTruthy();
-    const inputParchment = getByTestId("confirmation-dock").querySelector<HTMLInputElement>(
-      '[data-cf-field="writein"]'
-    )!;
-    expect(inputParchment.value).toBe("保留默认端口 3000");
-    // 焦点与光标位置自动还原到末尾
-    expect(document.activeElement).toBe(inputParchment);
-    expect(inputParchment.selectionStart).toBe("保留默认端口 3000".length);
-
-    // 3. 再次点击右上角热切换 -> 切到 Material（google_aistudio）
-    fireEvent.click(getByLabelText("切换气泡风格"));
-    expect(getByTestId("confirmation-dock").getAttribute("data-confirm-style")).toBe(
-      "google_aistudio"
-    );
-    expect(getByText("✦")).toBeTruthy();
-    const inputMaterial = getByTestId("confirmation-dock").querySelector<HTMLInputElement>(
-      '[data-cf-field="writein"]'
-    )!;
-    expect(inputMaterial.value).toBe("保留默认端口 3000");
-    expect(document.activeElement).toBe(inputMaterial);
-
-    // 4. 切回 Charcoal -> 展开态「收起审阅」依然 100% 保留！
-    fireEvent.click(getByLabelText("切换气泡风格"));
-    expect(getByTestId("confirmation-dock").getAttribute("data-confirm-style")).toBe(
-      "codex_desktop"
-    );
+    // 切换深浅双主题不卸载组件，草稿、展开态与焦点 100% 保留
+    act(() => {
+      useSettingsStore.getState().setTheme("light");
+    });
+    expect(document.documentElement.getAttribute("data-theme")).toBe("light");
     expect(getByText("收起审阅")).toBeTruthy();
+    expect(input.value).toBe("保留默认端口 3000");
+    expect(document.activeElement).toBe(input);
+
+    act(() => {
+      useSettingsStore.getState().setTheme("dark");
+    });
+    expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+    expect(input.value).toBe("保留默认端口 3000");
   });
 
-  it("导航态（无输入框聚焦）通过右上角按钮热切换三套风格时，Dock 保持焦点不脱落到 body", () => {
-    useConfirmationStore.getState().enqueue(makeLongDiffApproval());
-    const { getByTestId, getByLabelText } = render(
-      <ConfirmationDock sessionId="sess_swap" agentName="Genesis" />
+  it("头部预留 [Subagent Badge] 槽位：自动识别 request.agent_id 并支持外部注入自定义槽位", () => {
+    useConfirmationStore
+      .getState()
+      .enqueue(makeLongDiffApproval({ agent_id: "agent-worker42" }));
+    const { getByTestId, getByText, rerender } = render(
+      <ConfirmationDock sessionId="sess_ide" agentName="Genesis" />
     );
 
-    const dock = getByTestId("confirmation-dock");
-    // 模拟用户先聚焦在旧风格的按钮上再触发热切换（旧按钮即将被卸载）
-    const swapBtn = getByLabelText("切换气泡风格");
-    act(() => {
-      swapBtn.focus();
-    });
-    expect(dock.contains(document.activeElement)).toBe(true);
+    const badge = getByTestId("cf-subagent-badge");
+    expect(badge.textContent).toContain("子代理 · worker42");
 
-    fireEvent.click(swapBtn);
-    expect(dock.getAttribute("data-confirm-style")).toBe("claude_desktop");
-    // 旧风格按钮卸载后，焦点被自动归还给 Dock 根节点而非掉回 document.body
-    expect(dock.contains(document.activeElement)).toBe(true);
+    rerender(
+      <ConfirmationDock
+        sessionId="sess_ide"
+        agentName="Genesis"
+        subagentBadge={<span>CodeWorker · 自定义槽位</span>}
+      />
+    );
+    expect(getByText("CodeWorker · 自定义槽位")).toBeTruthy();
   });
 
-  it("表单场景下热切换三套风格，完整保留表单字段值、实时 JSON 错误与当前聚焦字段", () => {
+  it("表单场景实时校验 JSON 语法错误并在切主题后完整保留字段值与焦点", () => {
     useConfirmationStore.getState().enqueue(makeFormEvent());
     const { getByTestId, getByText } = render(
-      <ConfirmationDock sessionId="sess_swap" agentName="Genesis" />
+      <ConfirmationDock sessionId="sess_ide" agentName="Genesis" />
     );
 
     const envInput = getByTestId("confirmation-dock").querySelector<HTMLInputElement>(
@@ -199,39 +184,21 @@ describe("三套独立风格热切换：100% 保留草稿、展开态、表单�
     });
     fireEvent.change(jsonInput, { target: { value: "{\n  bad_json\n}" } });
 
-    // JSON 语法实时错误应含行号提示
-    expect(getByText(/JSON 语法错误/)).toBeTruthy();
-
-    // 切到 Parchment 与 Material，表单值、JSON 错误与聚焦字段均保留
-    act(() => {
-      useConfirmationStore.getState().setStyle("claude_desktop");
-    });
-    const jsonParchment = getByTestId("confirmation-dock").querySelector<HTMLTextAreaElement>(
-      '[data-cf-field="field:extra"]'
-    )!;
-    expect(
-      getByTestId("confirmation-dock").querySelector<HTMLInputElement>(
-        '[data-cf-field="field:env"]'
-      )?.value
-    ).toBe("production");
-    expect(jsonParchment.value).toBe("{\n  bad_json\n}");
-    expect(document.activeElement).toBe(jsonParchment);
     expect(getByText(/JSON 语法错误/)).toBeTruthy();
 
     act(() => {
-      useConfirmationStore.getState().setStyle("google_aistudio");
+      useSettingsStore.getState().setTheme("light");
     });
-    const jsonMaterial = getByTestId("confirmation-dock").querySelector<HTMLTextAreaElement>(
-      '[data-cf-field="field:extra"]'
-    )!;
-    expect(jsonMaterial.value).toBe("{\n  bad_json\n}");
-    expect(document.activeElement).toBe(jsonMaterial);
+    expect(envInput.value).toBe("production");
+    expect(jsonInput.value).toBe("{\n  bad_json\n}");
+    expect(document.activeElement).toBe(jsonInput);
+    expect(getByText(/JSON 语法错误/)).toBeTruthy();
   });
 
   it("点击右上角最小化按钮可折叠为紧凑条且不关闭请求，点击展开后完整保留草稿", () => {
     useConfirmationStore.getState().enqueue(makeLongDiffApproval());
     const { getByLabelText, getByTestId, queryByTestId } = render(
-      <ConfirmationDock sessionId="sess_swap" agentName="Genesis" />
+      <ConfirmationDock sessionId="sess_ide" agentName="Genesis" />
     );
 
     const writeIn = getByTestId("confirmation-dock").querySelector<HTMLInputElement>(
@@ -239,24 +206,57 @@ describe("三套独立风格热切换：100% 保留草稿、展开态、表单�
     )!;
     fireEvent.change(writeIn, { target: { value: "稍后再确认" } });
 
-    // 点击右上角最小化图标
     fireEvent.click(getByLabelText("最小化确认卡片"));
     expect(getByTestId("cf-minimized-bar")).toBeTruthy();
-    // 队列未关闭/未提交
-    expect(useConfirmationStore.getState().bySession.sess_swap?.length).toBe(1);
+    expect(useConfirmationStore.getState().bySession.sess_ide?.length).toBe(1);
 
-    // 最小化态热切换风格依然保持最小化条
-    act(() => {
-      useConfirmationStore.getState().setStyle("claude_desktop");
-    });
-    expect(getByTestId("cf-minimized-bar")).toBeTruthy();
-
-    // 点击展开恢复完整气泡，草稿原样保留
     fireEvent.click(getByLabelText("展开确认卡片"));
     expect(queryByTestId("cf-minimized-bar")).toBeNull();
     const restoredWriteIn = getByTestId(
       "confirmation-dock"
     ).querySelector<HTMLInputElement>('[data-cf-field="writein"]')!;
     expect(restoredWriteIn.value).toBe("稍后再确认");
+  });
+
+  it("短预览不渲染无意义的「展开审阅」按钮；「更多允许范围」菜单按 Esc 仅关菜单不关闭审批卡", () => {
+    useConfirmationStore.getState().enqueue(
+      makeLongDiffApproval({
+        request_id: "cf_short_bash",
+        items: [
+          {
+            item_id: "item_short",
+            tool_call_id: "tc_short",
+            title: "运行测试",
+            selection_mode: "approval",
+            risk_level: "medium",
+            tool_name: "workspace__execute_command",
+            scope_signature: "bash:pnpm test",
+            code_preview: { language: "bash", content: "pnpm test" },
+            custom_input: { enabled: true, mode: "override" },
+          },
+        ],
+      })
+    );
+
+    const { getByLabelText, queryByText, queryByRole } = render(
+      <ConfirmationDock sessionId="sess_ide" agentName="Genesis" />
+    );
+
+    expect(queryByText("展开审阅")).toBeNull();
+
+    const menuTrigger = getByLabelText("更多允许范围");
+    fireEvent.click(menuTrigger);
+    expect(queryByRole("menu")).toBeTruthy();
+
+    // 按 Escape 仅关闭范围菜单，不触发整个审批卡 dismiss
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(queryByRole("menu")).toBeNull();
+    expect(useConfirmationStore.getState().bySession.sess_ide?.length).toBe(1);
+
+    // 重新打开后点击卡片外区域关闭菜单
+    fireEvent.click(menuTrigger);
+    expect(queryByRole("menu")).toBeTruthy();
+    fireEvent.mouseDown(document.body);
+    expect(queryByRole("menu")).toBeNull();
   });
 });

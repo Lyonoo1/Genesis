@@ -4,58 +4,48 @@ import { jwtVerify } from "jose";
 
 /**
  * 校验 JWT 签名 + 过期时间（Edge Runtime 兼容）
- * 使用 Supabase JWT Secret 进行 HMAC-SHA256 签名验证
+ * 严格使用环境变量中配置的密钥进行 HMAC-SHA256 签名验证，彻底禁止无验签降级或硬编码默认密钥。
  */
 async function verifyJwt(token: string): Promise<boolean> {
-  const secret =
-    process.env.SUPABASE_JWT_SECRET ||
-    process.env.JWT_SECRET ||
-    "genesis-standalone-secret-key-at-least-32chars";
+  const secrets = [
+    process.env.JWT_SECRET,
+    process.env.SUPABASE_JWT_SECRET,
+  ]
+    .map((s) => (s || "").trim())
+    .filter((s) => s.length >= 16 && !s.includes("placeholder"));
 
-  try {
-    const secretKey = new TextEncoder().encode(secret);
-    const { payload } = await jwtVerify(token, secretKey, {
-      algorithms: ["HS256"],
-    });
-    // 确保有 sub（用户 ID）
-    return !!payload.sub;
-  } catch {
-    // 签名未对齐时降级为结构 + 有效期校验
-    return isJwtStructureValid(token);
-  }
-}
-
-/**
- * 降级检查：仅验证 JWT 结构和过期时间（无签名验证，仅用于未配置 JWT Secret 的开发环境）
- */
-function isJwtStructureValid(token: string): boolean {
-  try {
-    const parts = token.split(".");
-    if (parts.length !== 3) return false;
-
-    const payloadJson = atob(parts[1].replace(/-/g, "+").replace(/_/g, "/"));
-    const payload = JSON.parse(payloadJson);
-
-    if (payload.exp && typeof payload.exp === "number") {
-      const now = Math.floor(Date.now() / 1000);
-      if (payload.exp < now - 10) {
-        return false;
-      }
-    }
-
-    if (!payload.sub) {
-      return false;
-    }
-
-    return true;
-  } catch {
+  if (secrets.length === 0) {
     return false;
   }
+
+  for (const secret of secrets) {
+    try {
+      const secretKey = new TextEncoder().encode(secret);
+      const { payload } = await jwtVerify(token, secretKey, {
+        algorithms: ["HS256"],
+      });
+      if (payload.sub) {
+        return true;
+      }
+    } catch {
+      // 当前密钥不匹配，继续尝试下一个配置的密钥
+    }
+  }
+
+  return false;
 }
 
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
-  const token = request.cookies.get("genesis_auth_token")?.value;
+  const rawToken = request.cookies.get("genesis_auth_token")?.value;
+  let token = rawToken;
+  if (rawToken) {
+    try {
+      token = decodeURIComponent(rawToken);
+    } catch {
+      token = rawToken;
+    }
+  }
 
   // 1. 公开路径白名单：登录、API 接口、静态资源直接放行
   const isAuthRoute = pathname.startsWith("/login") || pathname.startsWith("/register");

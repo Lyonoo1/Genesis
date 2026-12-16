@@ -54,8 +54,18 @@ supabase/.env.local
 # Databases
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+
+# Genesis runtime & test artifacts
+.genesis/
+coverage/
+playwright-report/
+test-results/
 
 # Internal project docs
 GenesisCode项目文件/

@@ -49,6 +49,22 @@ async def install_skill(
     user: AuthenticatedUser = Depends(get_current_user),
     repo: SkillRepository = Depends(get_skill_repository),
 ):
+    from pathlib import Path
+    from services.skill_engine import validate_skill_storage_path
+
+    if skill_in.storage_path:
+        validate_skill_storage_path(skill_in.storage_path)
+
+    manifest = skill_in.manifest or {}
+    if isinstance(manifest, dict) and manifest.get("entrypoint"):
+        ep = str(manifest["entrypoint"]).strip()
+        if Path(ep).is_absolute() or ".." in Path(ep.replace("\\", "/")).parts:
+            raise AppException(
+                code=ErrorCode.FORBIDDEN,
+                message="安全策略拦截：非法的 Skill manifest entrypoint 路径",
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
+
     created = await repo.install(user.id, skill_in)
     return created
 

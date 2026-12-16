@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import { X, Loader2, Download, Trash2, Check } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { PluginItem, useMarketplaceStore } from "@/stores/useMarketplaceStore";
 import { SkillIcon } from "./SkillIcon";
 import { PermissionShield } from "./PermissionShield";
@@ -13,7 +14,13 @@ interface PluginDetailModalProps {
 
 export function PluginDetailModal({ plugin, onClose }: PluginDetailModalProps) {
   const { installedPluginIds, installPlugin, uninstallPlugin } =
-    useMarketplaceStore();
+    useMarketplaceStore(
+      useShallow((s) => ({
+        installedPluginIds: s.installedPluginIds,
+        installPlugin: s.installPlugin,
+        uninstallPlugin: s.uninstallPlugin,
+      }))
+    );
   const [loading, setLoading] = useState(false);
 
   if (!plugin) return null;

@@ -3,7 +3,7 @@ import time
 from typing import AsyncGenerator
 import pytest
 from services.llm_adapter import StreamChunk
-from services.subagent_runner import SubagentRunner
+from services.multi_agent_mesh import MultiAgentMesh, WorkspaceLockManager
 
 
 class MockSlowLLMAdapter:
@@ -23,34 +23,38 @@ class MockSlowLLMAdapter:
 
 @pytest.mark.anyio
 async def test_subagent_immediate_cancellation(tmp_path):
-    """验证正在运行的 Subagent 收到 cancel 信号时，能在 300ms 内优雅中断退出"""
+    """验证正在运行的 MultiAgentMesh 子代理收到 close_agent 中止信号时，能在 300ms 内优雅中断退出并释放锁"""
     mock_llm = MockSlowLLMAdapter()
-    runner = SubagentRunner(llm=mock_llm)
+    lock_mgr = WorkspaceLockManager()
+    mesh = MultiAgentMesh(llm=mock_llm, lock_manager=lock_mgr)
 
-    async def _run_sub():
-        events = []
-        async for chunk in runner.run(
-            workspace_root=str(tmp_path),
-            agent_type="explore",
-            task_prompt="测试慢速子代理取消",
-            model="mock-model",
-            max_steps=5,
-        ):
-            events.append(chunk)
-        return events
-
-    task = asyncio.create_task(_run_sub())
+    spawned = await mesh.spawn_agent(
+        task="测试慢速子代理取消",
+        mode="explore",
+        workspace_root=str(tmp_path),
+        session_id="sess_cancel",
+        model="mock-model",
+        api_key="sk-test",
+        max_steps=5,
+    )
+    aid = spawned["agent_id"]
+    info = mesh.get_agent(aid)
+    assert info is not None
     # 等待其启动并进入第一步
     await asyncio.sleep(0.05)
 
     t0 = time.perf_counter()
-    task.cancel()
+    close_res = await mesh.close_agent(aid, session_id="sess_cancel")
+    assert close_res["success"] is True
+    assert info.status == "TERMINATED"
 
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    if info.task_handle is not None:
+        with pytest.raises(asyncio.CancelledError):
+            await info.task_handle
 
     cancel_latency_ms = (time.perf_counter() - t0) * 1000
     assert cancel_latency_ms < 300, f"取消耗时过长: {cancel_latency_ms:.2f}ms"
+    assert lock_mgr.has_locks(aid) is False
 
 
 @pytest.mark.anyio

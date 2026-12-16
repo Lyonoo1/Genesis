@@ -5,7 +5,6 @@ import ReactMarkdown, { Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { FileCode, FileText, ExternalLink } from "lucide-react";
 import { CodeBlock } from "./CodeBlock";
-import { useSettingsStore } from "@/stores/useSettingsStore";
 import { useUIStore } from "@/stores/useUIStore";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { useSessionStore } from "@/stores/useSessionStore";
@@ -13,9 +12,9 @@ import { useSessionStore } from "@/stores/useSessionStore";
 interface MarkdownRendererProps {
   content: string;
   isStreaming?: boolean;
+  variant?: "prose" | "muted";
 }
 
-// 辅助函数：判断是否是代码文件路径引用（如 auth.ts, .env, AuthController.java, line 48 等）
 function isFilePathOrReference(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed || trimmed.includes("\n")) return false;
@@ -25,12 +24,10 @@ function isFilePathOrReference(text: string): boolean {
   return (
     /\.(ts|tsx|js|jsx|py|java|json|env|md|css|html|sql|go|rs|sh|yaml|yml|toml|xml|txt)(\b|:|\s|$)/i.test(
       trimmed
-    ) ||
-    /\bline\s+\d+\b/i.test(trimmed)
+    ) || /\bline\s+\d+\b/i.test(trimmed)
   );
 }
 
-// 辅助函数：提取代码块元数据（语言、文件名、文件路径）
 function extractCodeMetadata(
   className?: string,
   rawCode: string = "",
@@ -54,7 +51,8 @@ function extractCodeMetadata(
   }
 
   if (meta) {
-    const titleMatch = /(?:title|filename|file|path)=["']?([^"'\s]+)["']?/i.exec(meta);
+    const titleMatch =
+      /(?:title|filename|file|path)=["']?([^"'\s]+)["']?/i.exec(meta);
     if (titleMatch) {
       filePath = titleMatch[1];
       filename = filePath.split("/").pop();
@@ -66,7 +64,10 @@ function extractCodeMetadata(
 
   if (!filePath) {
     const firstLine = rawCode.trim().split("\n")[0] || "";
-    const commentMatch = /^(?:\/\/|#|\/\*|--)\s*(?:filepath|file|path|filename):\s*([^\s*]+)/i.exec(firstLine);
+    const commentMatch =
+      /^(?:\/\/|#|\/\*|--)\s*(?:filepath|file|path|filename):\s*([^\s*]+)/i.exec(
+        firstLine
+      );
     if (commentMatch) {
       filePath = commentMatch[1];
       filename = filePath.split("/").pop();
@@ -87,10 +88,12 @@ function extractCodeMetadata(
 export function MarkdownRenderer({
   content,
   isStreaming = false,
+  variant = "prose",
 }: MarkdownRendererProps) {
-  const { serifReading } = useSettingsStore();
-
-  // 防掉帧节流优化：在流式生成期间每 50ms 批量提交渲染一次，防止高频 parse Markdown AST
+  const isMuted = variant === "muted";
+  const bodySizeClass = isMuted ? "text-sm leading-relaxed" : "text-prose";
+  const bodyColorClass = isMuted ? "text-fg-secondary" : "text-fg-primary";
+  const headingColorClass = isMuted ? "text-fg-secondary" : "text-fg-primary";
   const [renderedContent, setRenderedContent] = useState(content);
   const lastUpdateTimeRef = useRef(0);
   const timerRef = useRef<NodeJS.Timeout | null>(null);
@@ -123,101 +126,119 @@ export function MarkdownRenderer({
   const handleOpenFile = React.useCallback(async (rawPath: string) => {
     if (!rawPath) return;
 
-    // 1. 展开右侧边栏（如果处于收起状态）
     const uiStore = useUIStore.getState();
     if (!uiStore.isRightSidebarOpen) {
       uiStore.openRightSidebar("files");
     }
 
-    // 2. 清理路径并剥离协议头与行号
+    const sessionState = useSessionStore.getState();
+    const activeSession = sessionState.sessions.find(
+      (s) => s.id === sessionState.activeSessionId
+    );
+    const activeProjectId =
+      activeSession?.project_id || sessionState.activeProjectId || null;
+    const boundProject = activeProjectId
+      ? sessionState.projects.find((p) => p && p.id === activeProjectId)
+      : null;
+
     let clean = rawPath.trim();
     clean = clean.replace(/^[(`"']+|[)`"']+$/g, "");
     clean = clean.replace(/(?:#L|:)\d+$/, "");
 
     if (clean.startsWith("file://")) {
       clean = clean.replace(/^file:\/\//, "");
-      const markerIdx = clean.indexOf("agentProject/");
-      if (markerIdx !== -1) {
-        clean = clean.slice(markerIdx + "agentProject/".length);
+      try {
+        clean = decodeURIComponent(clean);
+      } catch {}
+      const projectRoot = (boundProject?.folder_path || "")
+        .replace(/\\/g, "/")
+        .replace(/\/+$/, "");
+      const normalizedClean = clean.replace(/\\/g, "/");
+      if (projectRoot && normalizedClean.startsWith(`${projectRoot}/`)) {
+        clean = normalizedClean.slice(projectRoot.length + 1);
       } else {
-        const genesisIdx = clean.indexOf("Genesis/");
-        if (genesisIdx !== -1) {
-          clean = clean.slice(genesisIdx);
-        }
+        clean = normalizedClean;
       }
     }
 
     clean = clean.replace(/^\/+/, "");
     const fileName = clean.split("/").pop() || clean;
 
-    // 3. 异步尝试读取本地磁盘真实内容
-    let content = "";
+    let fileContent = "";
     try {
-      const { getDirectoryHandle, readLocalFile, scanDirectory } = await import(
-        "@/lib/workspace/localWorkspaceManager"
-      );
-      const activeSession = useSessionStore.getState().sessions.find(
-        (s) => s.id === useSessionStore.getState().activeSessionId
-      );
-      const targetKey = activeSession?.project_id || "genesis-default-workspace";
-      let handle = await getDirectoryHandle(targetKey);
-      if (!handle && targetKey !== "genesis-default-workspace") {
-        handle = await getDirectoryHandle("genesis-default-workspace");
-      }
-
-      if (handle) {
-        // 若只有纯文件名，在目录树中智能反查其完整相对路径
-        if (!clean.includes("/")) {
-          try {
-            const tree = await scanDirectory(handle, "", 0, 4);
-            const findPath = (nodes: any[]): string | null => {
-              for (const n of nodes) {
-                if (n.kind === "file" && (n.name === clean || n.path.endsWith("/" + clean))) {
-                  return n.path;
-                }
-                if (n.children) {
-                  const p = findPath(n.children);
-                  if (p) return p;
-                }
-              }
-              return null;
-            };
-            const matched = findPath(tree);
-            if (matched) {
-              clean = matched;
-            }
-          } catch {}
+      const { isElectronDesktop } = await import("@/lib/env");
+      if (!isElectronDesktop()) {
+        const { getDirectoryHandle, readLocalFile, scanDirectory } =
+          await import("@/lib/workspace/localWorkspaceManager");
+        type WorkspaceNode = Awaited<ReturnType<typeof scanDirectory>>[number];
+        const targetKey = activeProjectId || "genesis-default-workspace";
+        let handle = await getDirectoryHandle(targetKey);
+        if (!handle && targetKey !== "genesis-default-workspace") {
+          handle = await getDirectoryHandle("genesis-default-workspace");
         }
 
-        try {
-          const fileRes = await readLocalFile(handle, clean);
-          content = fileRes.content;
-        } catch {
-          if (clean.startsWith("Genesis/")) {
-            const sub = clean.replace(/^Genesis\//, "");
+        if (handle) {
+          if (!clean.includes("/")) {
             try {
-              const fileRes = await readLocalFile(handle, sub);
-              content = fileRes.content;
-              clean = sub;
+              const tree = await scanDirectory(handle, "", 0, 4);
+              const findPath = (nodes: WorkspaceNode[]): string | null => {
+                for (const n of nodes) {
+                  if (
+                    n.kind === "file" &&
+                    (n.name === clean || n.path.endsWith("/" + clean))
+                  ) {
+                    return n.path;
+                  }
+                  if (n.children) {
+                    const p = findPath(n.children);
+                    if (p) return p;
+                  }
+                }
+                return null;
+              };
+              const matched = findPath(tree);
+              if (matched) {
+                clean = matched;
+              }
             } catch {}
           }
+
+          try {
+            const fileRes = await readLocalFile(handle, clean);
+            fileContent = fileRes.content;
+          } catch {}
+        }
+      }
+
+      if (!fileContent) {
+        const { fetchWorkspaceFileApi } = await import("@/lib/api/workspace");
+        const apiRes = await fetchWorkspaceFileApi(
+          clean,
+          activeSession?.id || null,
+          activeProjectId
+        );
+        if (apiRes?.success && typeof apiRes.content === "string") {
+          fileContent = apiRes.content;
         }
       }
     } catch (err) {
-      console.warn("[MarkdownRenderer] 读取本地文件失败，采用空模板打开:", err);
+      console.warn("[MarkdownRenderer] 读取工作区文件失败，采用空模板打开:", err);
     }
 
-    // 4. 调用工作台调度器打开或激活该文件 Tab
     const workbench = useWorkbenchStore.getState();
     workbench.openFileInExplorer({
       filePath: clean,
       title: fileName,
-      content: content || `// ${clean}\n// (从工作区加载中...)`,
+      content: fileContent || `// ${clean}\n// (从工作区加载中...)`,
     });
   }, []);
 
   const components: Components = useMemo(
     () => ({
+      pre({ children }) {
+        return <>{children}</>;
+      },
+
       code({
         node,
         className,
@@ -226,7 +247,7 @@ export function MarkdownRenderer({
       }: React.ComponentPropsWithoutRef<"code"> & {
         node?: { data?: { meta?: string | null } };
       }) {
-        const match = /language-(\w+)/.exec(className || "");
+        const match = /language-([^\s]+)/.exec(className || "");
         const isInline = !match && !String(children).includes("\n");
 
         if (isInline) {
@@ -242,20 +263,18 @@ export function MarkdownRenderer({
                   e.stopPropagation();
                   handleOpenFile(textContent);
                 }}
-                className="inline-flex items-center gap-1.5 px-2 py-0.5 my-0.5 rounded-[5px] bg-[#1E2430] hover:bg-[#283852] border border-[#2A4365]/60 hover:border-[#3B82F6]/60 text-[#60A5FA] hover:text-white font-mono text-[13px] transition-all shadow-sm cursor-pointer group select-none text-left"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 my-0.5 rounded-ctrl bg-elevated hover:bg-active border border-hairline hover:border-strong text-fg-primary font-mono text-code transition-colors cursor-pointer group select-none text-left align-baseline"
                 title={`点击在工作台中预览：${textContent}`}
               >
-                <FileCode className="w-3.5 h-3.5 text-[#60A5FA] group-hover:text-blue-300 shrink-0 group-hover:scale-105 transition-transform" />
-                <span className="leading-none underline decoration-transparent group-hover:decoration-blue-400/50 underline-offset-2 transition-all">
-                  {children}
-                </span>
+                <FileCode className="w-3 h-3 text-fg-muted group-hover:text-accent shrink-0 transition-colors" />
+                <span className="leading-none">{children}</span>
               </button>
             );
           }
 
           return (
             <code
-              className="font-mono text-[13px] px-1.5 py-0.5 rounded-[5px] bg-[#2A2A2A] text-white border border-white/[0.08] mx-0.5 font-normal"
+              className="font-mono text-code px-1.5 py-0.5 rounded-ctrl bg-elevated text-fg-primary border border-hairline mx-0.5 font-normal"
               {...props}
             >
               {children}
@@ -283,19 +302,29 @@ export function MarkdownRenderer({
 
       p({ children }) {
         return (
-          <p className="mb-3.5 last:mb-0 leading-[1.75] text-[#ECECED]">
+          <p
+            className={
+              isMuted
+                ? "mb-2 last:mb-0 text-sm leading-relaxed text-fg-secondary"
+                : "mb-3 last:mb-0 text-prose text-fg-primary"
+            }
+          >
             {children}
           </p>
         );
       },
 
       strong({ children }) {
-        return <strong className="font-semibold text-white">{children}</strong>;
+        return (
+          <strong className={`font-semibold ${headingColorClass}`}>
+            {children}
+          </strong>
+        );
       },
 
       blockquote({ children }) {
         return (
-          <blockquote className="border-l-2 border-[#3E3E48] pl-3.5 my-3.5 italic text-[#9E9EA8] bg-white/[0.02] py-1 rounded-r">
+          <blockquote className="border-l-2 border-strong pl-3.5 my-3 text-fg-secondary">
             {children}
           </blockquote>
         );
@@ -303,7 +332,7 @@ export function MarkdownRenderer({
 
       table({ children }) {
         return (
-          <div className="my-4 overflow-x-auto rounded-xl border border-hairline/80 shadow-md">
+          <div className="my-3.5 overflow-x-auto rounded-card border border-hairline">
             <table className="w-full border-collapse text-xs text-left">
               {children}
             </table>
@@ -313,7 +342,7 @@ export function MarkdownRenderer({
 
       thead({ children }) {
         return (
-          <thead className="bg-[#1C1C20] border-b border-hairline text-white font-medium">
+          <thead className="bg-panel border-b border-hairline text-fg-primary font-medium">
             {children}
           </thead>
         );
@@ -321,7 +350,7 @@ export function MarkdownRenderer({
 
       th({ children }) {
         return (
-          <th className="p-2.5 font-medium border-r border-hairline/60 last:border-r-0">
+          <th className="px-2.5 py-2 font-medium border-r border-hairline last:border-r-0">
             {children}
           </th>
         );
@@ -329,7 +358,7 @@ export function MarkdownRenderer({
 
       td({ children }) {
         return (
-          <td className="p-2.5 border-t border-hairline/60 border-r border-hairline/60 last:border-r-0 text-[#A1A1AA]">
+          <td className="px-2.5 py-2 border-t border-hairline border-r border-hairline last:border-r-0 text-fg-secondary">
             {children}
           </td>
         );
@@ -337,7 +366,9 @@ export function MarkdownRenderer({
 
       ul({ children }) {
         return (
-          <ul className="list-disc pl-5 my-3 space-y-2 text-[#ECECED] marker:text-[#6E6E78]">
+          <ul
+            className={`list-disc pl-5 my-2.5 space-y-1.5 ${bodySizeClass} ${bodyColorClass} marker:text-fg-muted`}
+          >
             {children}
           </ul>
         );
@@ -345,19 +376,25 @@ export function MarkdownRenderer({
 
       ol({ children }) {
         return (
-          <ol className="list-decimal pl-5 my-3 space-y-2 text-[#ECECED] marker:text-[#6E6E78]">
+          <ol
+            className={`list-decimal pl-5 my-2.5 space-y-1.5 ${bodySizeClass} ${bodyColorClass} marker:text-fg-muted`}
+          >
             {children}
           </ol>
         );
       },
 
       li({ children }) {
-        return <li className="leading-[1.75]">{children}</li>;
+        return <li className={bodySizeClass}>{children}</li>;
       },
 
       h1({ children }) {
         return (
-          <h1 className="text-xl font-semibold tracking-tight text-white mt-6 mb-3 border-b border-hairline pb-1.5 font-sans">
+          <h1
+            className={`${
+              isMuted ? "text-sm mt-4 mb-2" : "text-title mt-5 mb-2.5"
+            } font-semibold tracking-tight ${headingColorClass} border-b border-hairline pb-1.5 font-sans`}
+          >
             {children}
           </h1>
         );
@@ -365,7 +402,11 @@ export function MarkdownRenderer({
 
       h2({ children }) {
         return (
-          <h2 className="text-lg font-semibold tracking-tight text-white mt-5 mb-2.5 font-sans">
+          <h2
+            className={`${
+              isMuted ? "text-sm mt-3.5 mb-1.5" : "text-prose mt-4 mb-2"
+            } font-semibold tracking-tight ${headingColorClass} font-sans`}
+          >
             {children}
           </h2>
         );
@@ -373,22 +414,29 @@ export function MarkdownRenderer({
 
       h3({ children }) {
         return (
-          <h3 className="text-base font-semibold text-white mt-4 mb-2 font-sans">
+          <h3
+            className={`${
+              isMuted ? "text-xs mt-3 mb-1" : "text-sm mt-3.5 mb-1.5"
+            } font-semibold ${headingColorClass} font-sans`}
+          >
             {children}
           </h3>
         );
       },
 
       hr() {
-        return <hr className="my-6 border-t border-hairline/60" />;
+        return <hr className="my-5 border-t border-hairline" />;
       },
 
       a({ href, children }) {
         const textContent = String(children);
-        const isFile = isFilePathOrReference(textContent) || (href ? isFilePathOrReference(href) : false);
+        const isFile =
+          isFilePathOrReference(textContent) ||
+          (href ? isFilePathOrReference(href) : false);
 
         if (isFile) {
-          const targetPath = href && href.startsWith("file://") ? href : textContent;
+          const targetPath =
+            href && href.startsWith("file://") ? href : textContent;
           return (
             <button
               type="button"
@@ -397,13 +445,11 @@ export function MarkdownRenderer({
                 e.stopPropagation();
                 handleOpenFile(targetPath);
               }}
-              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[5px] bg-[#1E2430] hover:bg-[#283852] border border-[#2B4C7E]/50 hover:border-[#3B82F6]/60 text-[#58A6FF] hover:text-white font-mono text-[13px] transition-all my-0.5 shadow-sm group cursor-pointer select-none text-left"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-ctrl bg-elevated hover:bg-active border border-hairline hover:border-strong text-fg-primary font-mono text-code transition-colors my-0.5 group cursor-pointer select-none text-left align-baseline"
               title={`点击在工作台中预览：${textContent}`}
             >
-              <FileText className="w-3.5 h-3.5 text-[#58A6FF] group-hover:text-blue-300 shrink-0 group-hover:scale-105 transition-transform" />
-              <span className="underline decoration-transparent group-hover:decoration-blue-400/50 underline-offset-2 transition-all">
-                {children}
-              </span>
+              <FileText className="w-3 h-3 text-fg-muted group-hover:text-accent shrink-0 transition-colors" />
+              <span className="leading-none">{children}</span>
             </button>
           );
         }
@@ -413,7 +459,7 @@ export function MarkdownRenderer({
             href={href}
             target="_blank"
             rel="noreferrer"
-            className="text-[#58A6FF] hover:text-[#79B8FF] underline underline-offset-4 decoration-[#58A6FF]/40 hover:decoration-[#58A6FF] transition-colors inline-flex items-center gap-0.5"
+            className="text-accent hover:underline underline-offset-4 transition-colors inline-flex items-center gap-0.5"
           >
             <span>{children}</span>
             <ExternalLink className="w-3 h-3 opacity-60 ml-0.5" />
@@ -421,26 +467,22 @@ export function MarkdownRenderer({
         );
       },
     }),
-    [handleOpenFile]
+    [handleOpenFile, isMuted, bodySizeClass, bodyColorClass, headingColorClass]
   );
 
   return (
     <div
-      className={`prose-invert max-w-none text-[15px] leading-[1.75] transition-all duration-150 ${
-        serifReading ? "font-serif tracking-normal" : "font-sans tracking-normal"
-      }`}
+      className={`max-w-none font-sans tracking-normal ${bodySizeClass} ${bodyColorClass}`}
     >
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
         {renderedContent}
       </ReactMarkdown>
-      {/* 流式生成实时光标 */}
       {isStreaming && (
         <span
-          className="inline-block w-1.5 h-4 ml-1 bg-[#58A6FF] align-middle rounded-sm animate-pulse"
+          className="inline-block w-1.5 h-4 ml-1 bg-accent align-middle rounded-ctrl animate-pulse"
           aria-hidden="true"
         />
       )}
     </div>
   );
 }
-

@@ -17,6 +17,7 @@ import {
   Folder,
   AlertTriangle,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useSessionStore } from "@/stores/useSessionStore";
 
 function formatTimeAgo(dateString?: string): string {
@@ -43,7 +44,17 @@ export function HistoryTab() {
     unarchiveSession,
     deleteSession,
     updateSessionDetails,
-  } = useSessionStore();
+  } = useSessionStore(
+    useShallow((s) => ({
+      sessions: s.sessions,
+      projects: s.projects,
+      setActiveSessionId: s.setActiveSessionId,
+      archiveSession: s.archiveSession,
+      unarchiveSession: s.unarchiveSession,
+      deleteSession: s.deleteSession,
+      updateSessionDetails: s.updateSessionDetails,
+    }))
+  );
 
   const [search, setSearch] = useState("");
   const [filterMode, setFilterMode] = useState<"all" | "active" | "archived">(

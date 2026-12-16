@@ -23,6 +23,19 @@ def get_session_repository() -> SessionRepository:
     return SessionRepository()
 
 
+def _ensure_not_owned_by_other(user_id: str, session_id: str) -> None:
+    """若目标 session_id 在库中已存在且归属其他用户，立即返回 403 阻断跨租户 IDOR"""
+    from core.sqlite_db import db_get_session_owner
+
+    owner = db_get_session_owner(session_id)
+    if owner is not None and str(owner) != str(user_id):
+        raise AppException(
+            code=ErrorCode.FORBIDDEN,
+            message="无权操作其他用户的会话",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+
+
 @router.post(
     "/{session_id}/completion",
     summary="全双工 ReAct 智能体多步 Tool Calling 与打字机流式响应",
@@ -40,11 +53,31 @@ async def send_chat_completion(
     session_repo: SessionRepository = Depends(get_session_repository),
     service: ChatService = Depends(get_chat_service),
 ):
-    # 1. 验证会话存在且属于当前用户 (若不存在自动创建初始化，确保开发环境零报错)
+    # 1. 阻断跨用户向他人 session_id 注入对话流或污染事件总线
+    _ensure_not_owned_by_other(user.id, session_id)
+
+    # 2. 若客户端显式传入自定义 base_url，先执行统一 SSRF 出站地址校验
+    if req.base_url and req.base_url.strip():
+        from core.ssrf_guard import validate_outbound_url
+
+        validate_outbound_url(req.base_url, allow_localhost_if_configured=True)
+
     sess = await session_repo.get_by_id(user.id, session_id)
     if not sess:
-        from models.schemas.session import SessionCreate
-        sess = await session_repo.create(user.id, SessionCreate(title="新对话"))
+        from core.sqlite_db import db_upsert_session
+
+        now = datetime.now(timezone.utc).isoformat()
+        sess = db_upsert_session(
+            {
+                "id": str(session_id),
+                "user_id": str(user.id),
+                "title": "新对话",
+                "pinned": False,
+                "is_archived": False,
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
 
     # 2. 检查会话是否正在运行中，若正在运行则自动进入实时插话 (Mid-task Steering) 流程
     if service.is_task_running(user.id, session_id):
@@ -105,6 +138,7 @@ async def steer_chat_completion(
     user: AuthenticatedUser = Depends(get_current_user),
     service: ChatService = Depends(get_chat_service),
 ):
+    _ensure_not_owned_by_other(user.id, session_id)
     content = req.get("content") or req.get("message", "")
     if not content or not str(content).strip():
         raise AppException(
@@ -137,10 +171,32 @@ async def stop_chat_completion(
     user: AuthenticatedUser = Depends(get_current_user),
     service: ChatService = Depends(get_chat_service),
 ):
+    _ensure_not_owned_by_other(user.id, session_id)
     stopped = service.stop_task(user.id, session_id)
     if stopped:
         return ChatStopResponse(success=True, message="已成功中止当前生成任务")
     return ChatStopResponse(success=False, message="当前会话无正在运行的生成任务")
+
+
+async def _require_owned_session(
+    session_repo: SessionRepository, user_id: str, session_id: str
+) -> dict:
+    """强制校验目标会话存在且归属当前用户"""
+    sess = await session_repo.get_by_id(user_id, session_id)
+    if sess is None:
+        raise AppException(
+            code=ErrorCode.SESSION_NOT_FOUND,
+            message="目标会话不存在或无权访问",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+    owner_id = sess.get("user_id") if isinstance(sess, dict) else getattr(sess, "user_id", None)
+    if str(owner_id) != str(user_id):
+        raise AppException(
+            code=ErrorCode.FORBIDDEN,
+            message="无权操作其他用户的会话",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+    return sess
 
 
 @router.post(
@@ -153,8 +209,11 @@ async def steer_subagent_endpoint(
     agent_id: str,
     req: dict,
     user: AuthenticatedUser = Depends(get_current_user),
+    session_repo: SessionRepository = Depends(get_session_repository),
 ):
     from services.multi_agent_mesh import multi_agent_mesh
+
+    await _require_owned_session(session_repo, user.id, session_id)
 
     content = req.get("content") or req.get("message", "")
     if not content or not str(content).strip():
@@ -167,8 +226,16 @@ async def steer_subagent_endpoint(
         agent_id=agent_id,
         message=str(content).strip(),
         interrupt=interrupt,
+        user_id=user.id,
+        session_id=session_id,
     )
     if not res.get("success"):
+        if res.get("forbidden"):
+            raise AppException(
+                code=ErrorCode.FORBIDDEN,
+                message=res.get("error") or "无权操控该子代理",
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
         raise AppException(
             code=ErrorCode.NOT_FOUND,
             message=res.get("error") or "子代理不存在或未在运行中",
@@ -185,10 +252,22 @@ async def stop_subagent_endpoint(
     session_id: str,
     agent_id: str,
     user: AuthenticatedUser = Depends(get_current_user),
+    session_repo: SessionRepository = Depends(get_session_repository),
 ):
     from services.multi_agent_mesh import multi_agent_mesh
 
-    res = await multi_agent_mesh.close_agent(agent_id=agent_id)
+    await _require_owned_session(session_repo, user.id, session_id)
+    res = await multi_agent_mesh.close_agent(
+        agent_id=agent_id,
+        user_id=user.id,
+        session_id=session_id,
+    )
+    if not res.get("success") and res.get("forbidden"):
+        raise AppException(
+            code=ErrorCode.FORBIDDEN,
+            message=res.get("error") or "无权终止该子代理",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
     return res
 
 
@@ -198,13 +277,44 @@ async def stop_subagent_endpoint(
 )
 async def test_model_connection(
     req: dict,
+    user: AuthenticatedUser = Depends(get_current_user),
 ):
+    from core.crypto import is_masked_placeholder
+    from core.sqlite_db import db_list_models
+    from core.ssrf_guard import validate_outbound_url
+    from services.agent_guard import default_base_url_for_provider, extract_url_origin
     from services.llm_adapter import llm_adapter
 
     provider = req.get("provider", "openai")
-    base_url = req.get("base_url", "https://api.openai.com/v1")
-    api_key = req.get("api_key", "")
+    base_url = str(req.get("base_url") or default_base_url_for_provider(provider)).strip()
+    api_key = str(req.get("api_key") or "").strip()
     model = req.get("model", "gpt-4o")
+    model_config_id = req.get("model_config_id")
+
+    # 统一 SSRF 守卫校验（允许通过 ALLOW_LOCAL_LLM_HOSTS 显式白名单本机 Ollama/vLLM）
+    validate_outbound_url(base_url, allow_localhost_if_configured=True)
+
+    # 若前端未传明文 api_key（或传了脱敏掩码），允许通过已保存的 model_config_id 回查当前用户密钥
+    # 必须校验 base_url 与已保存配置的源 (scheme/host/port) 一致，防止篡改 base_url 窃取服务端加密密钥
+    if not api_key or is_masked_placeholder(api_key):
+        api_key = ""
+        if model_config_id:
+            saved = db_list_models(user.id)
+            matched = next((m for m in saved if m["id"] == str(model_config_id)), None)
+            if matched and matched.get("apiKey"):
+                saved_base = (
+                    str(matched.get("baseUrl") or "").strip()
+                    or default_base_url_for_provider(matched.get("provider"))
+                )
+                req_origin = extract_url_origin(base_url)
+                saved_origin = extract_url_origin(saved_base)
+                if req_origin is None or saved_origin is None or req_origin != saved_origin:
+                    raise AppException(
+                        code=ErrorCode.FORBIDDEN,
+                        message="安全策略拦截：修改 API Base URL 域名后必须重新输入 API Key，禁止向新地址复用旧密钥",
+                        status_code=status.HTTP_403_FORBIDDEN,
+                    )
+                api_key = str(matched["apiKey"])
 
     success, latency_ms, error_msg = await llm_adapter.test_connection(
         provider=provider,
@@ -226,8 +336,12 @@ async def test_model_connection(
 async def approve_tool_call(
     session_id: str,
     req: dict,
+    user: AuthenticatedUser = Depends(get_current_user),
+    session_repo: SessionRepository = Depends(get_session_repository),
 ):
     from services.permission_manager import permission_manager
+
+    await _require_owned_session(session_repo, user.id, session_id)
 
     payload = dict(req or {})
     if "decision" not in payload:
@@ -280,9 +394,14 @@ async def approve_tool_call(
     "/{session_id}/grants",
     summary="列出当前会话已授权的权限白名单签名",
 )
-async def list_session_grants(session_id: str):
+async def list_session_grants(
+    session_id: str,
+    user: AuthenticatedUser = Depends(get_current_user),
+    session_repo: SessionRepository = Depends(get_session_repository),
+):
     from services.permission_manager import permission_manager
 
+    await _require_owned_session(session_repo, user.id, session_id)
     grants = permission_manager.list_grants(session_id)
     return {
         "success": True,
@@ -295,9 +414,14 @@ async def list_session_grants(session_id: str):
     "/{session_id}/grants",
     summary="清空当前会话全部已授权的权限白名单签名",
 )
-async def clear_session_grants(session_id: str):
+async def clear_session_grants(
+    session_id: str,
+    user: AuthenticatedUser = Depends(get_current_user),
+    session_repo: SessionRepository = Depends(get_session_repository),
+):
     from services.permission_manager import permission_manager
 
+    await _require_owned_session(session_repo, user.id, session_id)
     permission_manager.clear_grants(session_id)
     return {
         "success": True,
@@ -320,25 +444,37 @@ async def session_events(
     from services.permission_manager import permission_manager
     from services.session_event_bus import session_event_bus
 
-    # 校验会话归属（若会话不存在仍允许订阅，避免新建会话尚未落库时前端 404 死循环）
+    # 强制校验会话存在且归属当前用户（使用 dict.get("user_id") 而非 getattr，不存在时返回 404）
     sess = await session_repo.get_by_id(user.id, session_id)
-    if sess is not None and str(getattr(sess, "user_id", user.id)) != str(user.id):
+    if sess is None:
+        raise AppException(
+            code=ErrorCode.SESSION_NOT_FOUND,
+            message="目标会话不存在或无权订阅事件流",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+    owner_id = sess.get("user_id") if isinstance(sess, dict) else getattr(sess, "user_id", None)
+    if str(owner_id) != str(user.id):
         raise AppException(
             code=ErrorCode.FORBIDDEN,
             message="无权订阅该会话事件流",
+            status_code=status.HTTP_403_FORBIDDEN,
         )
 
     q = session_event_bus.subscribe(session_id)
 
     async def _event_gen():
         try:
-            # 首包下发当前挂起请求快照与服务端时钟（支持刷新恢复与多标签页同步）
+            # 首包下发当前挂起请求快照、活跃子代理状态、会话级隔离写锁矩阵与服务端时钟（支持刷新恢复与多标签页同步）
+            from services.multi_agent_mesh import multi_agent_mesh
+
             yield format_sse(
                 SSEEventName.CONFIRMATION_SNAPSHOT.value,
                 {
                     "session_id": str(session_id),
                     "requests": permission_manager.snapshot(session_id),
                     "grants": permission_manager.list_grants(session_id),
+                    "subagents": multi_agent_mesh.list_session_agents(session_id),
+                    "lock_snapshot": multi_agent_mesh.get_session_lock_snapshot(session_id),
                     "server_now": datetime.now(timezone.utc).isoformat(),
                 },
             )
@@ -371,10 +507,28 @@ async def session_events(
     "/processes/{pid}/stop",
     summary="强制终止指定的后台守护进程",
 )
-async def stop_background_process_endpoint(pid: int):
+async def stop_background_process_endpoint(
+    pid: int,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
     from services.workspace_tool_executor import WorkspaceToolExecutor
 
-    success = WorkspaceToolExecutor.stop_background_process(pid)
+    try:
+        success = WorkspaceToolExecutor.stop_background_process(
+            pid, owner_user_id=user.id
+        )
+    except PermissionError as exc:
+        raise AppException(
+            code=ErrorCode.FORBIDDEN,
+            message=str(exc),
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+    if not success:
+        raise AppException(
+            code=ErrorCode.NOT_FOUND,
+            message=f"未找到受托管的后台进程 (PID: {pid})",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
     return {
         "success": success,
         "pid": pid,
@@ -384,12 +538,17 @@ async def stop_background_process_endpoint(pid: int):
 
 @router.get(
     "/processes",
-    summary="列出当前存活的所有后台守护进程",
+    summary="列出当前用户存活的所有后台守护进程",
 )
-async def list_background_processes_endpoint(session_id: Optional[str] = None):
+async def list_background_processes_endpoint(
+    session_id: Optional[str] = None,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
     from services.workspace_tool_executor import WorkspaceToolExecutor
 
-    processes = WorkspaceToolExecutor.list_background_processes(session_id=session_id)
+    processes = WorkspaceToolExecutor.list_background_processes(
+        session_id=session_id, owner_user_id=user.id
+    )
     return {
         "success": True,
         "processes": processes,
@@ -410,50 +569,51 @@ class RevertFilesRequest(BaseModel):
     "/revert",
     summary="撤销代码变更并恢复原内容",
 )
-async def revert_files_endpoint(req: RevertFilesRequest):
+async def revert_files_endpoint(
+    req: RevertFilesRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+    session_repo: SessionRepository = Depends(get_session_repository),
+):
     import logging
+    from core.workspace_guard import is_forbidden_workspace_path
     from services.workspace_tool_executor import WorkspaceToolExecutor
-    from services.terminal_manager import get_default_workspace
     from services.chat_service import chat_service
 
     logger = logging.getLogger("genesis.revert")
 
-    # 多级解析工作区：优先对齐 chat_service 所使用的真实项目目录，回退至 Genesis 根目录
+    if req.session_id:
+        await _require_owned_session(session_repo, user.id, req.session_id)
+
     primary_root = await chat_service.resolve_workspace_root(
-        user_id="default_user",
+        user_id=user.id,
         session_id=req.session_id,
     )
-    fallback_root = get_default_workspace()
-    roots = [primary_root]
-    if fallback_root and fallback_root not in roots:
-        roots.append(fallback_root)
+    if primary_root.startswith("bridge://") or is_forbidden_workspace_path(primary_root):
+        raise AppException(
+            code=ErrorCode.FORBIDDEN,
+            message="安全策略拦截：当前工作区不可执行本地撤销操作",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
 
     reverted = []
     for item in req.files:
         path = item.path.strip()
         if not path:
             continue
-        reverted_this = False
-        for ws_root in roots:
-            try:
-                full_path = WorkspaceToolExecutor.resolve_safe_path(ws_root, path)
-                if item.original_content is None or item.original_content == "":
-                    # 之前是新建文件，撤销时将其删除
-                    if full_path.exists():
-                        full_path.unlink()
-                        reverted_this = True
-                        break
-                else:
-                    # 还原已有文件为修改前的内容
-                    full_path.parent.mkdir(parents=True, exist_ok=True)
-                    full_path.write_text(item.original_content, encoding="utf-8")
-                    reverted_this = True
-                    break
-            except Exception as exc:
-                logger.debug("尝试在工作区 %s 下撤销 %s 异常: %s", ws_root, path, exc)
-
-        if reverted_this:
-            reverted.append(path)
+        try:
+            full_path = WorkspaceToolExecutor.resolve_safe_path(primary_root, path)
+            if item.original_content is None or item.original_content == "":
+                # 之前是新建文件，撤销时将其删除
+                if full_path.exists():
+                    full_path.unlink()
+                    reverted.append(path)
+            else:
+                # 还原已有文件为修改前的内容
+                full_path.parent.mkdir(parents=True, exist_ok=True)
+                full_path.write_text(item.original_content, encoding="utf-8")
+                reverted.append(path)
+        except Exception as exc:
+            logger.debug("尝试在工作区 %s 下撤销 %s 异常: %s", primary_root, path, exc)
 
     return {
         "success": True,

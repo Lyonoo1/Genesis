@@ -295,7 +295,7 @@ async def test_chat_service_plan_mode_end_to_end_preserves_tools_schema():
 
 
 @pytest.mark.anyio
-async def test_preemptive_controller_interrupts_slow_tool_under_100ms_and_recovers():
+async def test_preemptive_controller_interrupts_slow_tool_under_100ms_and_recovers(tmp_path):
     """验证慢工具 (5s) 执行期间收到 trigger_steer(preempt=True) 在 100ms 内抢占中断并注入半截输出恢复下一轮推理"""
     local_registry = ToolRegistry()
 
@@ -337,6 +337,7 @@ async def test_preemptive_controller_interrupts_slow_tool_under_100ms_and_recove
     res = await sm.execute_tool_call(
         tool_name="workspace__slow_build",
         tool_args={},
+        workspace_root=str(tmp_path),
         controller=controller,
         step=1,
     )

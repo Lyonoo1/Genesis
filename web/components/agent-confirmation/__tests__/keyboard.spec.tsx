@@ -171,20 +171,44 @@ describe("useDockKeyboard 作用域、IME 与误批准防护", () => {
     });
   });
 
-  it("Material 风格高危操作选中「拒绝」后按 ⌘↵ 或 Enter 必须提交 rejected，绝不误批准", async () => {
+  it("遗留 google_aistudio 偏好下 ArrowDown 绝不隐式升级为 approveSession，且高危写回覆盖按 ⌘↵ 提交 rejected", async () => {
     useConfirmationStore.setState({ style: "google_aistudio", hydrated: true });
-    useConfirmationStore.getState().enqueue(makeToolApprovalEvent("high", null));
-    const { getByTestId } = render(<Harness />);
+    useConfirmationStore.getState().enqueue(makeToolApprovalEvent("medium", "bash:npm run"));
+    const { getByTestId, unmount } = render(<Harness />);
     const dock = getByTestId("confirmation-dock");
     act(() => {
       dock.focus();
       vi.advanceTimersByTime(500);
     });
 
-    // 在 Material 单选审批项中按 ArrowDown 选中「拒绝」（无 session 选项时 index=1）
+    // 即使遗留偏好为 google_aistudio，单卡模式按 ArrowDown + Enter 也绝不能误触发 session 级授权
     fireEvent.keyDown(dock, { key: "ArrowDown" });
     await act(async () => {
-      fireEvent.keyDown(dock, { key: "Enter", metaKey: true });
+      fireEvent.keyDown(dock, { key: "Enter" });
+    });
+    expect(mockedSubmit).toHaveBeenCalledTimes(1);
+    expect(mockedSubmit.mock.calls[0][1]).toMatchObject({
+      kind: "tool_approval",
+      decision: "approved",
+      permission_scope: "once",
+    });
+
+    // 高危操作填写覆盖修改意见后按 ⌘↵ 必须提交 rejected，绝不误批准
+    unmount();
+    mockedSubmit.mockClear();
+    useConfirmationStore.getState().resetStore();
+    useConfirmationStore.setState({ style: "google_aistudio", hydrated: true });
+    useConfirmationStore.getState().enqueue(makeToolApprovalEvent("high", null));
+    const highView = render(<Harness />);
+    const highDock = highView.getByTestId("confirmation-dock");
+    const writeIn = highDock.querySelector<HTMLInputElement>('[data-cf-field="writein"]')!;
+    act(() => {
+      writeIn.focus();
+      vi.advanceTimersByTime(500);
+    });
+    fireEvent.change(writeIn, { target: { value: "改成干跑模式" } });
+    await act(async () => {
+      fireEvent.keyDown(writeIn, { key: "Enter", metaKey: true });
     });
 
     expect(mockedSubmit).toHaveBeenCalledTimes(1);

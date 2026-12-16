@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import { Copy, Check, RotateCw, ThumbsUp, ThumbsDown } from "lucide-react";
 import { copyToClipboard } from "@/lib/clipboard";
+import { IconButton } from "@/components/ui";
 
 interface AssistantActionBarProps {
   content: string;
@@ -66,61 +67,60 @@ export function AssistantActionBar({
       : null;
 
   return (
-    <div className="h-6 mt-3 flex items-center text-[#71717A] select-none">
-      {/* 左侧操作按钮组与结束时间/耗时 */}
-      <div className="flex items-center gap-0.5 -ml-1.5">
+    <div className="h-6 mt-2.5 flex items-center text-fg-muted select-none">
+      <div className="flex items-center gap-0.5 -ml-1">
         <button
+          type="button"
           onClick={handleCopy}
-          className="p-1.5 rounded-md hover:bg-white/[0.08] hover:text-white transition-colors flex items-center gap-1 cursor-pointer"
+          className="h-6 px-1.5 rounded-ctrl hover:bg-hover hover:text-fg-primary transition-colors flex items-center gap-1 cursor-pointer"
           title="复制整篇回复"
+          aria-label="复制整篇回复"
         >
           {copied ? (
             <>
-              <Check className="w-3.5 h-3.5 text-white" />
-              <span className="text-[10px] font-mono text-white">已复制</span>
+              <Check className="w-3.5 h-3.5 text-status-success" />
+              <span className="text-2xs font-mono text-fg-primary">已复制</span>
             </>
           ) : (
-            <Copy className="w-3.5 h-3.5 stroke-[1.8]" />
+            <Copy className="w-3.5 h-3.5 stroke-[1.7]" />
           )}
         </button>
 
         {onRegenerate && (
-          <button
+          <IconButton
+            size="xs"
             onClick={onRegenerate}
-            className="p-1.5 rounded-md hover:bg-white/[0.08] hover:text-white transition-colors cursor-pointer"
             title="重新生成"
+            aria-label="重新生成"
           >
-            <RotateCw className="w-3.5 h-3.5 stroke-[1.8]" />
-          </button>
+            <RotateCw className="w-3.5 h-3.5 stroke-[1.7]" />
+          </IconButton>
         )}
 
-        <button
+        <IconButton
+          size="xs"
           onClick={() => setFeedback(feedback === "like" ? null : "like")}
-          className={`p-1.5 rounded-md hover:bg-white/[0.08] transition-colors cursor-pointer ${
-            feedback === "like"
-              ? "text-white"
-              : "hover:text-white"
-          }`}
+          className={feedback === "like" ? "text-fg-primary bg-active" : ""}
           title="好评"
+          aria-label="好评"
         >
-          <ThumbsUp className="w-3.5 h-3.5 stroke-[1.8]" />
-        </button>
+          <ThumbsUp className="w-3.5 h-3.5 stroke-[1.7]" />
+        </IconButton>
 
-        <button
+        <IconButton
+          size="xs"
           onClick={() => setFeedback(feedback === "dislike" ? null : "dislike")}
-          className={`p-1.5 rounded-md hover:bg-white/[0.08] transition-colors cursor-pointer ${
-            feedback === "dislike"
-              ? "text-red-400"
-              : "hover:text-white"
-          }`}
+          className={
+            feedback === "dislike" ? "text-status-danger bg-active" : ""
+          }
           title="差评"
+          aria-label="差评"
         >
-          <ThumbsDown className="w-3.5 h-3.5 stroke-[1.8]" />
-        </button>
+          <ThumbsDown className="w-3.5 h-3.5 stroke-[1.7]" />
+        </IconButton>
 
-        {/* 点踩图标右侧：结束时间、纯耗时与累计消耗 */}
         {(formattedTime || formattedLatency || formattedTokens) && (
-          <div className="flex items-center gap-1.5 ml-2 text-[11px] font-mono text-[#71717A]/80 tracking-tight">
+          <div className="flex items-center gap-1.5 ml-2 text-2xs font-mono tabular-nums text-fg-muted tracking-tight">
             {formattedTime && <span>{formattedTime}</span>}
             {formattedTime && (formattedLatency || formattedTokens) && (
               <span>·</span>
@@ -130,7 +130,7 @@ export function AssistantActionBar({
             {formattedTokens && (
               <span
                 title={`本轮多步工具调用累计消耗：${metrics?.tokens?.toLocaleString()} tokens（含各步上下文往返，非单次上下文窗口占用）`}
-                className="cursor-help hover:text-zinc-300 transition-colors"
+                className="cursor-help hover:text-fg-secondary transition-colors"
               >
                 {formattedTokens}
               </span>

@@ -19,6 +19,7 @@ import {
   useConfirmationStore,
 } from "../store/useConfirmationStore";
 import { validateFormFields, validateSingleField } from "./formValidator";
+import { formatSubagentLabel } from "../styles/ConfirmationCardCore";
 
 export const SINGLE_AUTO_ADVANCE_MS = 220;
 export const COUNTDOWN_VISIBLE_THRESHOLD_S = 15;
@@ -246,16 +247,24 @@ export function useConfirmationEngine({
         if (!it) continue;
         items.push(it);
         keys.push(ag.request.request_id);
-        const aid = ag.request.agent_id;
-        sources.push(aid ? `子代理 · ${String(aid).slice(-8)}` : "主代理");
+        const label = formatSubagentLabel(
+          ag.request.agent_id,
+          ag.request.agent_role,
+          ag.request.display_name
+        );
+        sources.push(label || "主代理");
       }
       return { batchItems: items, batchItemKeys: keys, batchItemSources: sources };
     }
     if (isNativeBatch && request) {
       const items = request.items || [];
       const keys = items.map((it) => it.item_id);
-      const aid = request.agent_id;
-      const src = aid ? `子代理 · ${String(aid).slice(-8)}` : "主代理";
+      const label = formatSubagentLabel(
+        request.agent_id,
+        request.agent_role,
+        request.display_name
+      );
+      const src = label || "主代理";
       const sources = items.map(() => src);
       return { batchItems: items, batchItemKeys: keys, batchItemSources: sources };
     }

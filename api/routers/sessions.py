@@ -236,18 +236,23 @@ async def generate_title_endpoint(
     session_repo: SessionRepository = Depends(get_session_repo),
     message_repo: MessageRepository = Depends(get_message_repo),
 ):
+    from services.agent_guard import resolve_effective_model_credentials
     from services.chat_service import chat_service
 
-    db_res = await message_repo.list_by_session(user.id, session_id, limit=5)
+    db_res = await message_repo.list_by_session(session_id, user.id, limit=5)
     msgs = db_res[0] if isinstance(db_res, tuple) else db_res
     first_user_msg = next((m for m in msgs if m.get("role") == "user"), None)
     if not first_user_msg or not first_user_msg.get("content"):
         current = await session_repo.get_by_id(user.id, session_id)
         return current
 
+    model_cfg = resolve_effective_model_credentials(user_id=user.id, model=None)
     new_title = await chat_service.generate_session_title(
         content=first_user_msg["content"],
-        model="deepseek-chat",
+        model=model_cfg["model"],
+        api_key=model_cfg["api_key"],
+        base_url=model_cfg["base_url"],
+        provider=model_cfg["provider"],
     )
     if new_title:
         updated = await session_repo.update(

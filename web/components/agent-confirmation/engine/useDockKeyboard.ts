@@ -103,19 +103,9 @@ export function useDockKeyboard({
       const item = engine.currentItem;
       const kind = engine.entry.request.kind;
 
-      const isMaterialRejectionSelected = () => {
-        if (engine.effectiveStyle !== "google_aistudio") return false;
-        const hasSessionOption = Boolean(item.scope_signature);
-        const rejectIdx = hasSessionOption ? 2 : 1;
-        return engine.approvalSelectionIndex >= rejectIdx;
-      };
-
       const executeToolApprovalConfirm = () => {
         if (kind === "plan_approval") {
-          const reviseSelected =
-            engine.effectiveStyle === "google_aistudio" &&
-            engine.approvalSelectionIndex >= 1;
-          if (engine.isOverrideActive || reviseSelected) {
+          if (engine.isOverrideActive) {
             engine.requestPlanChanges(engine.customText);
           } else {
             engine.approvePlan();
@@ -124,17 +114,6 @@ export function useDockKeyboard({
         }
         if (engine.isOverrideActive) {
           engine.denyAndRedirect(engine.customText);
-          return;
-        }
-        if (engine.effectiveStyle === "google_aistudio") {
-          const hasSessionOption = Boolean(item.scope_signature);
-          if (engine.approvalSelectionIndex === 0) {
-            engine.approveOnce();
-          } else if (hasSessionOption && engine.approvalSelectionIndex === 1) {
-            engine.approveSession();
-          } else {
-            engine.rejectTool();
-          }
           return;
         }
         // 默认永远只触发 Allow once，绝不触发 Always allow
@@ -147,7 +126,13 @@ export function useDockKeyboard({
           if (engine.isReadOnlyResolved || engine.isSubmitting) return;
           e.preventDefault();
           e.stopPropagation();
-          if (kind === "tool_approval" || kind === "plan_approval") {
+          if (engine.isBatchMode) {
+            if (engine.batchAllResolved) {
+              engine.submitBatch();
+            } else {
+              engine.decideBatchItem("approved", "once", true);
+            }
+          } else if (kind === "tool_approval" || kind === "plan_approval") {
             executeToolApprovalConfirm();
           } else {
             engine.confirmFocusedOrAdvance();
@@ -224,7 +209,7 @@ export function useDockKeyboard({
           return;
         }
 
-        // ⌘↵ / Ctrl↵：确认当前选中动作（高危操作允许显式组合键确认；Material 严格尊重当前单选审批项）
+        // ⌘↵ / Ctrl↵：确认当前动作（高危操作允许显式组合键确认；若已填写覆盖意见则拒绝并重定向）
         if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key === "Enter") {
           e.preventDefault();
           e.stopPropagation();
@@ -232,43 +217,12 @@ export function useDockKeyboard({
           return;
         }
 
-        // Material 单选审批项 1/2/3 与 ↑↓ 导航
-        if (engine.effectiveStyle === "google_aistudio") {
-          const hasSessionOption = Boolean(item.scope_signature);
-          const totalChoices = hasSessionOption ? 3 : 2;
-          if (e.key === "ArrowDown") {
-            e.preventDefault();
-            engine.setApprovalSelectionIndex(
-              (engine.approvalSelectionIndex + 1) % totalChoices
-            );
-            return;
-          }
-          if (e.key === "ArrowUp") {
-            e.preventDefault();
-            engine.setApprovalSelectionIndex(
-              (engine.approvalSelectionIndex - 1 + totalChoices) % totalChoices
-            );
-            return;
-          }
-          if (/^[1-3]$/.test(e.key)) {
-            if (!armed) return;
-            const num = parseInt(e.key, 10) - 1;
-            if (num < totalChoices) {
-              e.preventDefault();
-              engine.setApprovalSelectionIndex(num);
-            }
-            return;
-          }
-        }
-
-        // 普通 Enter：400ms 防误触 + 高危批准禁止单纯 Enter（拒绝/覆盖纠偏动作放行）
+        // 普通 Enter：400ms 防误触 + 高危批准禁止单纯 Enter（覆盖纠偏拒绝动作放行）
         if (e.key === "Enter") {
           e.preventDefault();
           e.stopPropagation();
           if (!armed) return;
-          const isDenialAction =
-            engine.isOverrideActive || isMaterialRejectionSelected();
-          if (item.risk_level === "high" && !isDenialAction) return;
+          if (item.risk_level === "high" && !engine.isOverrideActive) return;
 
           executeToolApprovalConfirm();
           return;

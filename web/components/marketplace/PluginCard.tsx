@@ -11,7 +11,7 @@ interface PluginCardProps {
 }
 
 export function PluginCard({ plugin, onSelect }: PluginCardProps) {
-  const { installedPluginIds } = useMarketplaceStore();
+  const installedPluginIds = useMarketplaceStore((s) => s.installedPluginIds);
   const isInstalled = installedPluginIds.includes(plugin.id);
 
   return (

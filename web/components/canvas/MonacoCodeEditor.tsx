@@ -1,18 +1,58 @@
 "use client";
 
-import React, { useRef, useEffect, useCallback } from "react";
+import React, { useRef, useEffect, useCallback, useState } from "react";
 import Editor, { OnMount, BeforeMount } from "@monaco-editor/react";
 import type * as Monaco from "monaco-editor";
+import { MessageSquarePlus } from "lucide-react";
 import { EditorLoadingSkeleton } from "./EditorLoadingSkeleton";
+import { useChatStore } from "@/stores/useChatStore";
+import { useSessionStore } from "@/stores/useSessionStore";
+import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
+import { useCanvasStore } from "@/stores/useCanvasStore";
 
 interface MonacoCodeEditorProps {
   value: string;
   language: string;
   onChange: (value: string) => void;
   onSave?: () => void;
+  filePath?: string;
+  sessionId?: string | null;
   readOnly?: boolean;
   wordWrap?: boolean;
   minimap?: boolean;
+}
+
+export function pushEditorSelectionToChat(params: {
+  filePath?: string;
+  startLine: number;
+  endLine: number;
+  content: string;
+  sessionId?: string | null;
+}): void {
+  const resolvedPath =
+    params.filePath ||
+    useWorkbenchStore.getState().selectedFilePath ||
+    useCanvasStore.getState().getActiveArtifact()?.filePath ||
+    "untitled";
+  const resolvedSessionId =
+    params.sessionId ?? useSessionStore.getState().activeSessionId ?? "draft";
+  const scopeKey = resolvedSessionId || "draft";
+  const fileName = resolvedPath.split("/").pop() || resolvedPath;
+  const startLine = Math.max(1, params.startLine);
+  const endLine = Math.max(startLine, params.endLine);
+
+  useChatStore.getState().addAttachedContext(
+    {
+      id: `sel:${resolvedPath}:${startLine}-${endLine}`,
+      kind: "selection",
+      label: `${fileName}:${startLine}-${endLine}`,
+      path: resolvedPath,
+      start_line: startLine,
+      end_line: endLine,
+      content: params.content,
+    },
+    scopeKey
+  );
 }
 
 export function MonacoCodeEditor({
@@ -20,14 +60,16 @@ export function MonacoCodeEditor({
   language,
   onChange,
   onSave,
+  filePath,
+  sessionId,
   readOnly = false,
   wordWrap = true,
   minimap = false,
 }: MonacoCodeEditorProps) {
   const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
+  const [hasSelection, setHasSelection] = useState(false);
 
   const handleBeforeMount: BeforeMount = (monaco) => {
-    // 注入 Genesis 专属极客暗黑主题
     monaco.editor.defineTheme("genesis-dark", {
       base: "vs-dark",
       inherit: true,
@@ -69,6 +111,46 @@ export function MonacoCodeEditor({
     onSaveRef.current = onSave;
   }, [onSave]);
 
+  const filePathRef = useRef(filePath);
+  useEffect(() => {
+    filePathRef.current = filePath;
+  }, [filePath]);
+
+  const sessionIdRef = useRef(sessionId);
+  useEffect(() => {
+    sessionIdRef.current = sessionId;
+  }, [sessionId]);
+
+  const sendCurrentSelectionToChat = useCallback(() => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    const model = editor.getModel();
+    const selection = editor.getSelection();
+    if (!model || !selection) return;
+
+    const isEmpty = selection.isEmpty();
+    const startLine = selection.startLineNumber;
+    const endLine = selection.endLineNumber;
+    const selectedText = isEmpty
+      ? model.getLineContent(selection.positionLineNumber)
+      : model.getValueInRange(selection);
+
+    if (!selectedText.trim()) return;
+
+    pushEditorSelectionToChat({
+      filePath: filePathRef.current,
+      startLine,
+      endLine,
+      content: selectedText,
+      sessionId: sessionIdRef.current,
+    });
+  }, []);
+
+  const sendSelectionRef = useRef(sendCurrentSelectionToChat);
+  useEffect(() => {
+    sendSelectionRef.current = sendCurrentSelectionToChat;
+  }, [sendCurrentSelectionToChat]);
+
   const handleOnMount: OnMount = (editor, monaco) => {
     editorRef.current = editor;
     monaco.editor.setTheme("genesis-dark");
@@ -78,13 +160,31 @@ export function MonacoCodeEditor({
       onSaveRef.current?.();
     });
 
-    // 聚焦与初始微调
+    // 绑定 ⌘L / Ctrl+L 选区加入对话上下文
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyL, () => {
+      sendSelectionRef.current();
+    });
+
+    editor.addAction({
+      id: "genesis.addSelectionToChat",
+      label: "添加到对话上下文 (Add to Chat)",
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyL],
+      contextMenuGroupId: "navigation",
+      contextMenuOrder: 1.5,
+      run: () => {
+        sendSelectionRef.current();
+      },
+    });
+
+    editor.onDidChangeCursorSelection((e) => {
+      setHasSelection(!e.selection.isEmpty());
+    });
+
     setTimeout(() => {
       editor.layout();
     }, 50);
   };
 
-  // 响应布局缩放治理 (ResizeObserver 防抖触发 editor.layout())
   const containerRef = useRef<HTMLDivElement>(null);
 
   const updateLayout = useCallback(() => {
@@ -110,7 +210,6 @@ export function MonacoCodeEditor({
     };
   }, [updateLayout]);
 
-  // 响应式动态配置项同步
   useEffect(() => {
     if (editorRef.current) {
       editorRef.current.updateOptions({
@@ -121,7 +220,6 @@ export function MonacoCodeEditor({
     }
   }, [wordWrap, minimap, readOnly]);
 
-  // 组件卸载时释放 editor 实例防内存泄漏
   useEffect(() => {
     return () => {
       if (editorRef.current) {
@@ -131,7 +229,20 @@ export function MonacoCodeEditor({
   }, []);
 
   return (
-    <div ref={containerRef} className="w-full h-full min-h-0 relative bg-[#161618]">
+    <div ref={containerRef} className="w-full h-full min-h-0 relative bg-canvas">
+      {hasSelection && (
+        <button
+          type="button"
+          data-testid="monaco-add-to-chat-btn"
+          onClick={sendCurrentSelectionToChat}
+          className="absolute top-2.5 right-4 z-20 inline-flex items-center gap-1.5 h-7 px-2.5 rounded-ctrl bg-elevated hover:bg-active border border-strong text-xs text-fg-primary transition-colors cursor-pointer"
+          title="将当前选中代码片段添加到对话上下文 (⌘L)"
+        >
+          <MessageSquarePlus className="w-3.5 h-3.5 text-accent shrink-0" />
+          <span>Add to Chat</span>
+          <span className="font-mono text-2xs text-fg-muted tabular-nums">⌘L</span>
+        </button>
+      )}
       <Editor
         height="100%"
         width="100%"

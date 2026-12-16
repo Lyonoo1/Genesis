@@ -13,7 +13,10 @@ import {
   ChevronRight,
 } from "lucide-react";
 import { ToolCallItem } from "@/types";
-import { useWorkbenchStore, inferAgentDisplayName } from "@/stores/useWorkbenchStore";
+import {
+  useWorkbenchStore,
+  inferAgentDisplayName,
+} from "@/stores/useWorkbenchStore";
 import { InlineSubAgentCard } from "./InlineSubAgentCard";
 
 interface ActionTimelineEntryProps {
@@ -37,12 +40,20 @@ function getActionMeta(name: string, args?: Record<string, unknown>) {
   }
   if (name.includes("list_dir")) {
     const p = (args?.path as string) || "";
-    return { icon: ListTree, label: `已列出 ${p || "目录"} 中的文件`, category: "read" };
+    return {
+      icon: ListTree,
+      label: `已列出 ${p || "目录"} 中的文件`,
+      category: "read",
+    };
   }
   if (name.includes("execute_command") || name.includes("exec_command")) {
     const cmd = String(args?.command || args?.cmd || "").trim();
-    const short = cmd.length > 45 ? cmd.slice(0, 45) + "..." : cmd;
-    return { icon: Terminal, label: `已运行 ${short || "终端命令"}`, category: "exec" };
+    const short = cmd.length > 48 ? cmd.slice(0, 48) + "..." : cmd;
+    return {
+      icon: Terminal,
+      label: `已运行 ${short || "终端命令"}`,
+      category: "exec",
+    };
   }
   if (name.includes("grep_search")) {
     const q = (args?.query as string) || "";
@@ -53,23 +64,39 @@ function getActionMeta(name: string, args?: Record<string, unknown>) {
     return { icon: Search, label: `已查找文件 "${pat}"`, category: "read" };
   }
   if (name.includes("dispatch_subagent") || name.includes("spawn_agent")) {
-    const t = (args?.mode as string) || (args?.agent_type as string) || "explore";
-    const prompt = (args?.task as string) || (args?.task_prompt as string) || "";
+    const t =
+      (args?.mode as string) || (args?.agent_type as string) || "explore";
+    const prompt =
+      (args?.task as string) || (args?.task_prompt as string) || "";
     const displayName = inferAgentDisplayName(t, prompt);
-    return { icon: Bot, label: `已调度: ${displayName}`, category: "subagent" };
+    return {
+      icon: Bot,
+      label: `已调度: ${displayName}`,
+      category: "subagent",
+    };
   }
   if (name.includes("todo_write")) {
     const todos = Array.isArray(args?.todos) ? args.todos : [];
-    return { icon: ListTree, label: `已更新任务清单 (${todos.length} 项)`, category: "todo" };
+    return {
+      icon: ListTree,
+      label: `已更新任务清单 (${todos.length} 项)`,
+      category: "todo",
+    };
   }
   return { icon: Terminal, label: name, category: "other" };
 }
 
-function parseDiffStats(output: unknown): { additions: number; deletions: number } | null {
+function parseDiffStats(
+  output: unknown
+): { additions: number; deletions: number } | null {
   if (!output) return null;
   let obj: unknown = output;
   if (typeof obj === "string") {
-    try { obj = JSON.parse(obj); } catch { return null; }
+    try {
+      obj = JSON.parse(obj);
+    } catch {
+      return null;
+    }
   }
   if (typeof obj === "object" && obj !== null) {
     const rec = obj as Record<string, unknown>;
@@ -80,12 +107,15 @@ function parseDiffStats(output: unknown): { additions: number; deletions: number
   return null;
 }
 
-export function ActionTimelineEntry({ toolCall, isStreaming, sessionId }: ActionTimelineEntryProps) {
+export function ActionTimelineEntry({
+  toolCall,
+  isStreaming,
+  sessionId,
+}: ActionTimelineEntryProps) {
   const [isDetailOpen, setIsDetailOpen] = React.useState(false);
   const meta = getActionMeta(toolCall.name, toolCall.args);
   const isSubagent = meta?.category === "subagent";
 
-  // 子代理委派原语直接渲染对话框内联可折叠子代理卡片（含 Steer / Stop / 右侧栏联动）
   if (isSubagent) {
     return (
       <InlineSubAgentCard
@@ -96,12 +126,10 @@ export function ActionTimelineEntry({ toolCall, isStreaming, sessionId }: Action
     );
   }
 
-  // todo_write returns null — skip rendering
   if (!meta) return null;
 
   const Icon = meta.icon;
 
-  // 状态精准解析：非流式状态下绝不死循环 loading
   let status: "running" | "success" | "failed" = "success";
   if (toolCall.status === "failed") {
     status = "failed";
@@ -181,59 +209,74 @@ export function ActionTimelineEntry({ toolCall, isStreaming, sessionId }: Action
       : String(toolCall.output)
     : null;
 
+  const isInteractive = isFileAction || Boolean(outputString);
+
   return (
     <div className="group select-none">
       <div
-        onClick={handleClick}
-        className={`flex items-center gap-2 py-1 px-1 rounded-md transition-colors text-xs ${
-          isFileAction || outputString
-            ? "cursor-pointer hover:bg-white/[0.04]"
+        role={isInteractive ? "button" : undefined}
+        tabIndex={isInteractive ? 0 : undefined}
+        aria-expanded={!isFileAction && Boolean(outputString) ? isDetailOpen : undefined}
+        onClick={isInteractive ? handleClick : undefined}
+        onKeyDown={
+          isInteractive
+            ? (e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  handleClick();
+                }
+              }
+            : undefined
+        }
+        className={`flex items-center gap-2 py-1 px-1.5 rounded-ctrl transition-colors text-xs ${
+          isInteractive
+            ? "cursor-pointer hover:bg-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
             : "cursor-default"
         }`}
       >
-        {/* Status */}
         {status === "running" ? (
-          <Loader2 className="w-3.5 h-3.5 text-blue-400 animate-spin shrink-0" />
+          <Loader2 className="w-3.5 h-3.5 text-accent animate-spin shrink-0" />
         ) : status === "failed" ? (
-          <Icon className="w-3.5 h-3.5 text-red-400 shrink-0" />
+          <Icon className="w-3.5 h-3.5 text-status-danger shrink-0" />
         ) : (
-          <Icon className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+          <Icon className="w-3.5 h-3.5 text-fg-muted shrink-0" />
         )}
 
-        {/* Label */}
-        <span className="text-zinc-300 truncate flex-1 font-mono text-[12px]">
+        <span className="text-fg-secondary group-hover:text-fg-primary truncate flex-1 font-mono text-xs transition-colors">
           {displayLabel}
         </span>
 
-        {/* Diff stats badge */}
         {diffStats && (
-          <div className="flex items-center gap-1 font-mono text-[10px] shrink-0">
+          <div className="flex items-center gap-1 font-mono text-2xs tabular-nums shrink-0">
             {diffStats.additions > 0 && (
-              <span className="text-emerald-400 font-semibold">+{diffStats.additions}</span>
+              <span className="text-status-success font-medium">
+                +{diffStats.additions}
+              </span>
             )}
             {diffStats.deletions > 0 && (
-              <span className="text-rose-400 font-semibold">-{diffStats.deletions}</span>
+              <span className="text-status-danger font-medium">
+                -{diffStats.deletions}
+              </span>
             )}
           </div>
         )}
 
-        {/* Unsaved indicator for file actions */}
         {isFileAction && (
-          <span className="w-1.5 h-1.5 rounded-full bg-blue-400 shrink-0" />
+          <span className="w-1.5 h-1.5 rounded-full bg-accent shrink-0" />
         )}
 
-        {/* Expand arrow */}
         {(isFileAction || outputString) && (
           <ChevronRight
-            className={`w-3 h-3 text-zinc-600 transition-transform shrink-0 ${
-              isDetailOpen ? "rotate-90 text-zinc-400" : "opacity-0 group-hover:opacity-100"
+            className={`w-3 h-3 text-fg-muted transition-transform shrink-0 ${
+              isDetailOpen
+                ? "rotate-90 text-fg-secondary"
+                : "opacity-0 group-hover:opacity-100"
             }`}
           />
         )}
 
-        {/* Latency */}
         {toolCall.latency_ms && (
-          <span className="text-[10px] text-zinc-600 font-mono shrink-0">
+          <span className="text-2xs text-fg-muted font-mono tabular-nums shrink-0">
             {toolCall.latency_ms > 1000
               ? `${(toolCall.latency_ms / 1000).toFixed(1)}s`
               : `${toolCall.latency_ms}ms`}
@@ -241,10 +284,10 @@ export function ActionTimelineEntry({ toolCall, isStreaming, sessionId }: Action
         )}
       </div>
 
-      {/* Expanded detail output */}
+      {/* 展开详情：无盒套盒，沿左侧 1px 引导轨展开 */}
       {isDetailOpen && outputString && !isFileAction && (
-        <div className="ml-5 my-1 p-2 rounded bg-black/40 border border-white/[0.06] text-[11px] font-mono text-zinc-400 max-h-48 overflow-y-auto select-text scrollbar-thin">
-          <pre className="whitespace-pre-wrap">{outputString}</pre>
+        <div className="ml-4 my-1 pl-3 border-l border-hairline py-1 text-2xs font-mono text-fg-secondary max-h-48 overflow-y-auto select-text scrollbar-thin">
+          <pre className="whitespace-pre-wrap m-0">{outputString}</pre>
         </div>
       )}
     </div>

@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from datetime import datetime, timezone
 from typing import Any, Optional
 import uuid as uuid_mod
@@ -10,9 +12,13 @@ from core.sqlite_db import (
     db_list_projects,
     db_get_project,
     db_upsert_project,
+    db_bulk_upsert_projects,
     db_delete_project,
+    run_db,
 )
 from models.schemas.project import ProjectCreate, ProjectUpdate
+
+logger = logging.getLogger("genesis.repo.project")
 
 
 class ProjectRepository:
@@ -22,56 +28,58 @@ class ProjectRepository:
         self._client = client
 
     @property
-    def client(self) -> Client:
-        if self._client is None:
-            self._client = get_supabase_client()
+    def client(self) -> Optional[Client]:
+        if self._client is None and settings.has_active_supabase:
+            try:
+                self._client = get_supabase_client()
+            except Exception:
+                logger.warning("初始化 Supabase 客户端失败，已降级本地 SQLite", exc_info=True)
+                self._client = None
         return self._client
 
     async def list_by_user(self, user_id: str) -> list[dict[str, Any]]:
         """获取用户全部项目，按创建时间倒序"""
-        projects = db_list_projects(str(user_id))
+        projects = await run_db(db_list_projects, str(user_id))
         if projects:
             return projects
 
-        if settings.has_active_supabase:
+        if settings.has_active_supabase and self.client:
             try:
-                res = (
-                    self.client.table("projects")
+                res = await asyncio.to_thread(
+                    lambda: self.client.table("projects")
                     .select("*")
                     .eq("user_id", str(user_id))
                     .order("created_at", desc=True)
                     .execute()
                 )
                 if res.data:
-                    for p in res.data:
-                        db_upsert_project(p)
+                    await run_db(db_bulk_upsert_projects, res.data)
                     return res.data
             except Exception:
-                pass
+                logger.warning("同步云端项目列表失败", exc_info=True)
         return projects
 
     async def get_by_id(
         self, user_id: str, project_id: str
     ) -> Optional[dict[str, Any]]:
         pid = str(project_id)
-        proj = db_get_project(str(user_id), pid)
+        proj = await run_db(db_get_project, str(user_id), pid)
         if proj:
             return proj
 
-        if settings.has_active_supabase:
+        if settings.has_active_supabase and self.client:
             try:
-                res = (
-                    self.client.table("projects")
+                res = await asyncio.to_thread(
+                    lambda: self.client.table("projects")
                     .select("*")
                     .eq("id", pid)
                     .eq("user_id", str(user_id))
                     .execute()
                 )
                 if res.data:
-                    db_upsert_project(res.data[0])
-                    return res.data[0]
+                    return await run_db(db_upsert_project, res.data[0])
             except Exception:
-                pass
+                logger.warning("拉取云端项目 [%s] 失败", pid, exc_info=True)
         return None
 
     async def create(self, user_id: str, project_in: ProjectCreate) -> dict[str, Any]:
@@ -90,20 +98,22 @@ class ProjectRepository:
             "created_at": now,
             "updated_at": now,
         }
-        saved = db_upsert_project(payload)
+        saved = await run_db(db_upsert_project, payload)
 
-        if settings.has_active_supabase:
+        if settings.has_active_supabase and self.client:
             try:
-                self.client.table("projects").insert(payload).execute()
+                await asyncio.to_thread(
+                    lambda: self.client.table("projects").insert(payload).execute()
+                )
             except Exception:
-                pass
+                logger.warning("同步创建云端项目 [%s] 失败", pid, exc_info=True)
         return saved
 
     async def update(
         self, user_id: str, project_id: str, project_in: ProjectUpdate
     ) -> dict[str, Any]:
         pid = str(project_id)
-        proj = db_get_project(str(user_id), pid)
+        proj = await run_db(db_get_project, str(user_id), pid)
         if not proj:
             raise AppException(
                 code=ErrorCode.NOT_FOUND, message="项目不存在", status_code=404
@@ -127,23 +137,34 @@ class ProjectRepository:
             update_data["is_archived"] = project_in.is_archived
 
         proj.update(update_data)
-        saved = db_upsert_project(proj)
+        saved = await run_db(db_upsert_project, proj)
 
-        if settings.has_active_supabase:
+        if settings.has_active_supabase and self.client:
             try:
-                self.client.table("projects").update(update_data).eq("id", pid).eq("user_id", str(user_id)).execute()
+                await asyncio.to_thread(
+                    lambda: self.client.table("projects")
+                    .update(update_data)
+                    .eq("id", pid)
+                    .eq("user_id", str(user_id))
+                    .execute()
+                )
             except Exception:
-                pass
+                logger.warning("同步更新云端项目 [%s] 失败", pid, exc_info=True)
         return saved
 
     async def delete(self, user_id: str, project_id: str) -> None:
         pid = str(project_id)
-        db_delete_project(str(user_id), pid)
+        await run_db(db_delete_project, str(user_id), pid)
 
-        if settings.has_active_supabase:
+        if settings.has_active_supabase and self.client:
             try:
-                self.client.table("projects").delete().eq("id", pid).eq(
-                    "user_id", str(user_id)
-                ).execute()
+                await asyncio.to_thread(
+                    lambda: self.client.table("projects")
+                    .delete()
+                    .eq("id", pid)
+                    .eq("user_id", str(user_id))
+                    .execute()
+                )
             except Exception:
-                pass
+                logger.warning("同步删除云端项目 [%s] 失败", pid, exc_info=True)
+

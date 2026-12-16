@@ -1,49 +1,71 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useCallback, useRef, useEffect } from "react";
 import { Copy, Edit3, Check, X, CornerDownLeft } from "lucide-react";
 import { Message } from "@/types";
 import { useChatStore } from "@/stores/useChatStore";
+import { Button, IconButton } from "@/components/ui";
 
 interface UserMessageItemProps {
   message: Message;
 }
 
-export function UserMessageItem({ message }: UserMessageItemProps) {
-  const { editAndResendMessage } = useChatStore();
+export const UserMessageItem = React.memo(function UserMessageItem({
+  message,
+}: UserMessageItemProps) {
+  const editAndResendMessage = useChatStore((s) => s.editAndResendMessage);
   const [copied, setCopied] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [editText, setEditText] = useState(message.content || "");
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const handleCopy = async () => {
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = useCallback(async () => {
     try {
       await navigator.clipboard.writeText(message.content || "");
       setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
     } catch {
       // fallback
     }
-  };
+  }, [message.content]);
 
-  const handleSaveEdit = () => {
+  const handleSaveEdit = useCallback(() => {
     const trimmed = editText.trim();
     if (trimmed && trimmed !== message.content) {
       editAndResendMessage(message.session_id, message.id, trimmed);
     }
     setIsEditing(false);
-  };
+  }, [
+    editAndResendMessage,
+    editText,
+    message.content,
+    message.id,
+    message.session_id,
+  ]);
 
   return (
-    <div className="flex flex-col items-end group my-4 relative select-text">
-      {/* 消息卡片主容器：Codex 经典深蓝圆角气泡 (截图 #183E76) */}
-      <div className="max-w-[85%] rounded-[20px] px-5 py-3 bg-[#183E76] shadow-[0_2px_12px_rgba(24,62,118,0.35)] select-text transition-all">
+    <div
+      data-testid="user-message-item"
+      className="flex flex-col items-stretch group relative select-text"
+    >
+      {/* 同轴左对齐通栏微凸指令面板 */}
+      <div className="w-full bg-surface border border-hairline rounded-card px-3.5 py-2.5 select-text transition-colors">
         {isEditing ? (
-          <div className="space-y-2 min-w-[280px]">
+          <div className="space-y-2.5">
             <textarea
               value={editText}
               onChange={(e) => setEditText(e.target.value)}
               rows={3}
-              className="w-full bg-[#143360] border border-[#2B5FA8] rounded-xl p-2.5 text-[14px] text-white focus:outline-none resize-none font-sans"
+              className="w-full bg-canvas border border-strong rounded-ctrl p-2.5 text-prose text-fg-primary focus:outline-none focus:border-accent resize-none font-sans"
               autoFocus
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
@@ -54,56 +76,56 @@ export function UserMessageItem({ message }: UserMessageItemProps) {
                 }
               }}
             />
-            <div className="flex items-center justify-end gap-2 text-xs">
-              <button
+            <div className="flex items-center justify-end gap-1.5">
+              <Button
+                variant="ghost"
+                size="sm"
                 onClick={() => setIsEditing(false)}
-                className="px-2.5 py-1 rounded-lg text-white/70 hover:text-white transition-colors flex items-center gap-1"
               >
                 <X className="w-3 h-3" />
                 <span>取消</span>
-              </button>
-              <button
-                onClick={handleSaveEdit}
-                className="px-3 py-1 rounded-lg bg-white hover:bg-neutral-200 text-black transition-colors flex items-center gap-1 font-medium"
-              >
-                <CornerDownLeft className="w-3 h-3 text-black" />
+              </Button>
+              <Button variant="primary" size="sm" onClick={handleSaveEdit}>
+                <CornerDownLeft className="w-3 h-3" />
                 <span>保存并重发</span>
-              </button>
+              </Button>
             </div>
           </div>
         ) : (
-          <p className="text-[14.5px] font-sans leading-relaxed text-white whitespace-pre-wrap break-words">
+          <p className="text-prose font-sans text-fg-primary whitespace-pre-wrap break-words">
             {message.content}
           </p>
         )}
       </div>
 
-      {/* 截图同款：气泡右下方复制操作 (悬浮或平时微弱显示) */}
+      {/* 悬停操作：复制与编辑重发 */}
       {!isEditing && (
-        <div className="flex items-center gap-1 mt-1.5 mr-1 text-[#71717A] opacity-0 group-hover:opacity-100 transition-opacity duration-150 select-none">
-          <button
+        <div className="flex items-center gap-0.5 mt-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity duration-150 select-none">
+          <IconButton
+            size="xs"
             onClick={handleCopy}
-            className="p-1 rounded hover:text-white hover:bg-white/[0.06] transition-colors"
+            aria-label="复制正文"
             title="复制正文"
           >
             {copied ? (
-              <Check className="w-3.5 h-3.5 text-white" />
+              <Check className="w-3.5 h-3.5 text-status-success" />
             ) : (
               <Copy className="w-3.5 h-3.5" />
             )}
-          </button>
-          <button
+          </IconButton>
+          <IconButton
+            size="xs"
             onClick={() => {
               setEditText(message.content || "");
               setIsEditing(true);
             }}
-            className="p-1 rounded hover:text-white hover:bg-white/[0.06] transition-colors"
+            aria-label="编辑重发"
             title="编辑重发"
           >
             <Edit3 className="w-3.5 h-3.5" />
-          </button>
+          </IconButton>
         </div>
       )}
     </div>
   );
-}
+});

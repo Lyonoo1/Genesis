@@ -13,6 +13,7 @@ import {
   Columns2,
   Rows2,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import {
   useWorkbenchStore,
   DiffFileItem,
@@ -78,31 +79,78 @@ export function ChangesTabView({
     revertDiffPatch,
     activeSessionId,
     allDiffFiles,
-  } = useWorkbenchStore();
-  const { customWidthPx } = useCanvasStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      openFileInExplorer: s.openFileInExplorer,
+      revertDiffPatch: s.revertDiffPatch,
+      activeSessionId: s.activeSessionId,
+      allDiffFiles: s.allDiffFiles,
+    }))
+  );
+  const customWidthPx = useCanvasStore((s) => s.customWidthPx);
 
   const storeChangesTab = useWorkbenchStore((s) =>
     s.tabs.find((t) => t.kind === "changes")
   ) as ChangesTabConfig | undefined;
+  const cachedSubagents = useWorkbenchStore(
+    (s) => s.workbenchBySession[s.activeSessionId]?.cachedSubagents || []
+  );
 
-  const effectiveFiles = useMemo(() => {
-    const base =
+  const [localAgentFilterId, setLocalAgentFilterId] = useState<string | null>(
+    storeChangesTab?.agentFilterId ?? null
+  );
+
+  useEffect(() => {
+    setLocalAgentFilterId(storeChangesTab?.agentFilterId ?? null);
+  }, [storeChangesTab?.agentFilterId]);
+
+  const allSessionFiles = useMemo(() => {
+    const primary =
       diffFiles && diffFiles.length > 0
         ? diffFiles
-        : storeChangesTab?.diffFiles && storeChangesTab.diffFiles.length > 0
-        ? storeChangesTab.diffFiles
-        : allDiffFiles || [];
-    return base.map((item) => {
-      const latest = (allDiffFiles || []).find((sf) => sf.path === item.path);
-      if (!latest) return item;
-      return {
+        : allDiffFiles && allDiffFiles.length > 0
+        ? allDiffFiles
+        : storeChangesTab?.diffFiles || [];
+    const byPath = new Map<string, DiffFileItem>();
+    for (const item of [...(storeChangesTab?.diffFiles || []), ...(allDiffFiles || []), ...primary]) {
+      const prev = byPath.get(item.path);
+      byPath.set(item.path, {
+        ...(prev || {}),
         ...item,
-        patchId: latest.patchId || latest.patch_id || item.patchId || item.patch_id,
-        patch_id: latest.patch_id || latest.patchId || item.patch_id || item.patchId,
-        status: latest.status || item.status || "pending",
+        patchId: item.patchId || item.patch_id || prev?.patchId || prev?.patch_id,
+        patch_id: item.patch_id || item.patchId || prev?.patch_id || prev?.patchId,
+        agentId: item.agentId || prev?.agentId,
+        status: item.status || prev?.status || "pending",
+      });
+    }
+    return Array.from(byPath.values());
+  }, [diffFiles, storeChangesTab?.diffFiles, allDiffFiles]);
+
+  const availableAgentFilters = useMemo(() => {
+    const ids = new Set<string>();
+    for (const f of allSessionFiles) {
+      if (f.agentId) ids.add(f.agentId);
+    }
+    if (localAgentFilterId) {
+      ids.add(localAgentFilterId);
+    }
+    return Array.from(ids).map((aid) => {
+      const inst = cachedSubagents.find((a) => a.id === aid);
+      return {
+        id: aid,
+        label: inst?.displayName || `子代理 (${aid.slice(-6)})`,
       };
     });
-  }, [diffFiles, storeChangesTab?.diffFiles, allDiffFiles]);
+  }, [allSessionFiles, cachedSubagents, localAgentFilterId]);
+
+  const effectiveFiles = useMemo(() => {
+    if (!localAgentFilterId) return allSessionFiles;
+    const selectedAgent = cachedSubagents.find((a) => a.id === localAgentFilterId);
+    const modifiedSet = new Set(selectedAgent?.modifiedFiles || []);
+    return allSessionFiles.filter(
+      (f) => f.agentId === localAgentFilterId || modifiedSet.has(f.path)
+    );
+  }, [allSessionFiles, localAgentFilterId, cachedSubagents]);
 
   const isCompact = (customWidthPx || 260) < 650;
   const [compactView, setCompactView] = useState<"diff" | "list">("diff");
@@ -167,15 +215,15 @@ export function ChangesTabView({
     );
   }, [effectiveFiles, activePath]);
 
-  // 计算增删总数
-  const sumAdd =
-    totalAdditions ||
-    storeChangesTab?.totalAdditions ||
-    effectiveFiles.reduce((acc, f) => acc + f.additions, 0);
-  const sumDel =
-    totalDeletions ||
-    storeChangesTab?.totalDeletions ||
-    effectiveFiles.reduce((acc, f) => acc + f.deletions, 0);
+  // 计算增删总数（按代理过滤态时以过滤后列表为准）
+  const filteredAdd = effectiveFiles.reduce((acc, f) => acc + f.additions, 0);
+  const filteredDel = effectiveFiles.reduce((acc, f) => acc + f.deletions, 0);
+  const sumAdd = localAgentFilterId
+    ? filteredAdd
+    : totalAdditions || storeChangesTab?.totalAdditions || filteredAdd;
+  const sumDel = localAgentFilterId
+    ? filteredDel
+    : totalDeletions || storeChangesTab?.totalDeletions || filteredDel;
 
   const filteredTreeFiles = useMemo(() => {
     if (!filterQuery.trim()) return effectiveFiles;
@@ -235,6 +283,37 @@ export function ChangesTabView({
           <span className="text-xs font-mono font-medium text-rose-400">
             -{sumDel}
           </span>
+          {(availableAgentFilters.length > 0 || localAgentFilterId) && (
+            <select
+              aria-label="按子代理筛选变更"
+              data-testid="changes-agent-filter"
+              value={localAgentFilterId || ""}
+              onChange={(e) => {
+                const nextId = e.target.value || null;
+                setLocalAgentFilterId(nextId);
+                if (storeChangesTab) {
+                  useWorkbenchStore
+                    .getState()
+                    .updateTab(storeChangesTab.id, { agentFilterId: nextId });
+                }
+              }}
+              className="h-6 px-2 rounded bg-[#222226] border border-white/10 text-[11px] text-[#ECECED] outline-none cursor-pointer"
+            >
+              <option value="">全部代理</option>
+              {availableAgentFilters.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+              {localAgentFilterId &&
+                !availableAgentFilters.some((o) => o.id === localAgentFilterId) && (
+                  <option value={localAgentFilterId}>
+                    {cachedSubagents.find((a) => a.id === localAgentFilterId)
+                      ?.displayName || `子代理 (${localAgentFilterId.slice(-6)})`}
+                  </option>
+                )}
+            </select>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0 text-[#8E8E93]">

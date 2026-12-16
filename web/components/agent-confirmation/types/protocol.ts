@@ -93,6 +93,8 @@ export interface ConfirmationRequestEvent {
   request_id: string;
   session_id: string;
   agent_id?: string | null;
+  agent_role?: string | null;
+  display_name?: string | null;
   kind: ConfirmationKind;
   ui_hint?: ConcreteConfirmStyle;
   dismissible: boolean;

@@ -16,8 +16,8 @@ from repositories.message_repository import MessageRepository
 from services.chat_service import ChatService, chat_service, format_sse
 from services.context_manager import ContextManager, AtomicTurn, context_manager
 from services.llm_adapter import LLMAdapter, StreamChunk
+from services.multi_agent_mesh import MultiAgentMesh, WorkspaceLockManager
 from services.preview_service import inject_preview_bridge, PREVIEW_BRIDGE_SCRIPT
-from services.subagent_runner import SubagentRunner, subagent_runner
 from services.todo_manager import TodoManager, todo_manager
 from services.tool_adapter import ToolAdapter
 from services.workspace_tool_executor import WorkspaceToolExecutor
@@ -67,21 +67,28 @@ class MockLLMAdapter(LLMAdapter):
 # ============================================================================
 
 def test_tool_adapter_subagent_schema():
-    """验证 ToolAdapter 注册了 workspace__dispatch_subagent 工具定义与契约"""
+    """验证 ToolAdapter 已废除 workspace__dispatch_subagent 并全量收敛至异步四原语"""
     tools = ToolAdapter.BUILTIN_WORKSPACE_TOOLS
-    tool = next((t for t in tools if t["function"]["name"] == "workspace__dispatch_subagent"), None)
-    assert tool is not None
-    params = tool["function"]["parameters"]
-    assert "agent_type" in params["properties"]
-    assert "task_prompt" in params["properties"]
-    assert params["properties"]["agent_type"]["enum"] == ["explore", "verify"]
-    assert set(params["required"]) == {"agent_type", "task_prompt"}
+    names = {t["function"]["name"] for t in tools}
+    assert "workspace__dispatch_subagent" not in names
+    assert {
+        "workspace__spawn_agent",
+        "workspace__wait_agent",
+        "workspace__send_input",
+        "workspace__close_agent",
+    }.issubset(names)
+
+    spawn_tool = next(t for t in tools if t["function"]["name"] == "workspace__spawn_agent")
+    params = spawn_tool["function"]["parameters"]
+    assert "task" in params["properties"]
+    assert "mode" in params["properties"]
+    assert params["properties"]["mode"]["enum"] == ["explore", "verify", "code_worker"]
 
 
 def test_subagent_runner_tool_filtering():
     """验证 explore 纯只读，verify 仅增加 execute_command，二者均严禁写文件与递归派发"""
-    runner = SubagentRunner()
-    explore_tools = runner._filter_allowed_tools("explore")
+    mesh = MultiAgentMesh(lock_manager=WorkspaceLockManager())
+    explore_tools = mesh._get_openai_tools("explore")
     explore_names = {t["function"]["name"] for t in explore_tools}
 
     assert explore_names == {
@@ -93,23 +100,21 @@ def test_subagent_runner_tool_filtering():
     assert "workspace__write_file" not in explore_names
     assert "workspace__edit_file" not in explore_names
     assert "workspace__delete_file" not in explore_names
-    assert "workspace__dispatch_subagent" not in explore_names
+    assert "workspace__spawn_agent" not in explore_names
     assert "workspace__execute_command" not in explore_names
 
-    verify_tools = runner._filter_allowed_tools("verify")
+    verify_tools = mesh._get_openai_tools("verify")
     verify_names = {t["function"]["name"] for t in verify_tools}
     assert "workspace__execute_command" in verify_names
     assert "workspace__write_file" not in verify_names
-    assert "workspace__dispatch_subagent" not in verify_names
+    assert "workspace__spawn_agent" not in verify_names
 
 
 @pytest.mark.anyio
-async def test_subagent_explore_execution_and_summary_truncation(temp_ws):
-    """验证子代理沙箱独立执行、调用只读工具并在 2000 字符内收敛返回"""
-    # 准备工作区文件
+async def test_subagent_explore_execution_and_full_summary(temp_ws):
+    """验证 MultiAgentMesh explore 子代理独立执行只读工具并无截断返回完整报告"""
     WorkspaceToolExecutor.write_file(temp_ws, "config.json", '{"version": "1.0", "name": "Genesis"}')
 
-    # 模拟两轮交互：第 1 轮 LLM 请求 read_file，第 2 轮 LLM 输出超长总结
     super_long_summary = "Analysis report:\n" + ("X" * 3000)
     mock_llm = MockLLMAdapter(
         responses=[
@@ -120,50 +125,39 @@ async def test_subagent_explore_execution_and_summary_truncation(temp_ws):
                     tool_name="workspace__read_file",
                     arguments={"path": "config.json"},
                 ),
-                StreamChunk(type="finish", finish_reason="tool_calls"),
+                StreamChunk(type="finish", finish_reason="tool_calls", input_tokens=15, output_tokens=5),
             ],
             [
                 StreamChunk(type="text", text=super_long_summary),
-                StreamChunk(type="finish", finish_reason="stop"),
+                StreamChunk(type="finish", finish_reason="stop", input_tokens=20, output_tokens=30),
             ],
         ]
     )
 
-    runner = SubagentRunner(llm=mock_llm)
-    progress_events = []
-    final_result = None
-
-    async for chunk in runner.run(
+    mesh = MultiAgentMesh(llm=mock_llm, lock_manager=WorkspaceLockManager())
+    spawned = await mesh.spawn_agent(
+        task="查阅 config.json 并总结",
+        mode="explore",
         workspace_root=temp_ws,
-        agent_type="explore",
-        task_prompt="查阅 config.json 并总结",
+        session_id="sess_p4_explore",
         model="gpt-4o",
+        api_key="sk-test",
         max_steps=8,
-        max_summary_length=2000,
-    ):
-        if chunk["type"] == "progress":
-            progress_events.append(chunk["data"])
-        elif chunk["type"] == "result":
-            final_result = chunk["data"]
+    )
+    aid = spawned["agent_id"]
+    wait_res = await mesh.wait_agent([aid], timeout_ms=5000, session_id="sess_p4_explore")
+    final_result = wait_res["completed"][aid]
 
-    # 1. 验证有进度事件产出
-    assert len(progress_events) >= 2
-    assert any(e.get("status") == "executing_tools" for e in progress_events)
-    thinking_event = next((e for e in progress_events if e.get("status") == "thinking"), None)
-    assert thinking_event is not None
-    assert thinking_event.get("task_prompt") == "查阅 config.json 并总结"
-
-    # 2. 验证最终收缩截断在 2000 字符以内
-    assert final_result is not None
     assert final_result["success"] is True
-    assert final_result["agent_type"] == "explore"
-    assert len(final_result["summary"]) <= 2000
-    assert "超出了 2,000 字符" in final_result["summary"] or "已自动截断" in final_result["summary"]
+    assert final_result["mode"] == "explore"
+    assert final_result["full_summary"] == super_long_summary
+    assert len(final_result["summary"]) == len(super_long_summary)
+    assert final_result["tokens_used"] == 70
 
 
 @pytest.mark.anyio
 async def test_subagent_forbidden_tool_interception(temp_ws):
-    """验证子代理企图调用破坏性/越权工具（如 write_file）时被沙箱硬拦截"""
+    """验证 explore 子代理企图调用破坏性/越权工具（如 write_file）时被沙箱硬拦截"""
     mock_llm = MockLLMAdapter(
         responses=[
             [
@@ -181,9 +175,17 @@ async def test_subagent_forbidden_tool_interception(temp_ws):
             ],
         ]
     )
-    runner = SubagentRunner(llm=mock_llm)
-    async for _ in runner.run(temp_ws, "explore", "测试越权", "gpt-4o", max_steps=4):
-        pass
+    mesh = MultiAgentMesh(llm=mock_llm, lock_manager=WorkspaceLockManager())
+    spawned = await mesh.spawn_agent(
+        task="测试越权",
+        mode="explore",
+        workspace_root=temp_ws,
+        session_id="sess_p4_forbid",
+        model="gpt-4o",
+        api_key="sk-test",
+        max_steps=4,
+    )
+    await mesh.wait_agent([spawned["agent_id"]], timeout_ms=5000, session_id="sess_p4_forbid")
 
     # 验证文件绝对没有被创建
     assert not (Path(temp_ws) / "hack.txt").exists()
@@ -403,13 +405,17 @@ def test_workspace_executor_auto_injects_index_html(temp_ws):
     assert "genesis-preview-bridge" in saved
 
 
-def test_preview_api_endpoint(temp_ws):
+def test_preview_api_endpoint(temp_ws, monkeypatch):
     """验证后端预览路由对静态 HTML 文件响应时探针注入"""
-    WorkspaceToolExecutor.write_file(temp_ws, "index.html", "<html><head></head><body>App</body></html>")
-    os.environ["WORKSPACE_ROOT"] = temp_ws
+    from routers.auth import _create_jwt
 
+    WorkspaceToolExecutor.write_file(temp_ws, "index.html", "<html><head></head><body>App</body></html>")
+    monkeypatch.setenv("WORKSPACE_ROOT", temp_ws)
+
+    token = _create_jwt("preview-user-1", "preview@genesis.local", "preview_user")
+    headers = {"Authorization": f"Bearer {token}"}
     client = TestClient(app)
-    resp = client.get("/api/preview/index.html")
+    resp = client.get("/api/preview/index.html", headers=headers)
     assert resp.status_code == 200
     assert "__genesis_preview_bridge__" in resp.text
     assert "genesis-preview-bridge" in resp.text
@@ -440,11 +446,17 @@ async def test_subagent_unprefixed_tool_name_supported(temp_ws):
             ],
         ]
     )
-    runner = SubagentRunner(llm=mock_llm)
-    final_res = None
-    async for c in runner.run(temp_ws, "explore", "阅读 readme.md", "gpt-4o"):
-        if c["type"] == "result":
-            final_res = c["data"]
+    mesh = MultiAgentMesh(llm=mock_llm, lock_manager=WorkspaceLockManager())
+    spawned = await mesh.spawn_agent(
+        task="阅读 readme.md",
+        mode="explore",
+        workspace_root=temp_ws,
+        session_id="sess_unprefixed",
+        model="gpt-4o",
+        api_key="sk-test",
+    )
+    wait_res = await mesh.wait_agent([spawned["agent_id"]], timeout_ms=5000, session_id="sess_unprefixed")
+    final_res = wait_res["completed"][spawned["agent_id"]]
 
     assert final_res is not None
     assert final_res["success"] is True
@@ -452,12 +464,12 @@ async def test_subagent_unprefixed_tool_name_supported(temp_ws):
 
 
 def test_subagent_filter_allowed_tools_defaults_to_explore():
-    """验证异常或未知 agent_type 严格兜底为只读探索模式，防止越权执行命令"""
-    runner = SubagentRunner()
-    tools = runner._filter_allowed_tools("unknown_type")
+    """验证异常或未知 mode 严格兜底为只读探索模式，防止越权执行命令"""
+    mesh = MultiAgentMesh(lock_manager=WorkspaceLockManager())
+    tools = mesh._get_openai_tools("unknown_type")
     names = {t["function"]["name"] for t in tools}
     assert "workspace__execute_command" not in names
-    assert names == runner.EXPLORE_ALLOWED_TOOLS
+    assert names == mesh.EXPLORE_ALLOWED_TOOLS
 
 
 def test_todo_manager_string_json_parsing_and_db_recovery():
@@ -629,32 +641,36 @@ def test_workspace_executor_edit_file_preserves_bridge_on_index_html(temp_ws):
     assert "__genesis_preview_bridge__" in content_after_edit
 
 
-def test_preview_api_session_scoped_and_nested_paths(temp_ws):
+def test_preview_api_session_scoped_and_nested_paths(temp_ws, monkeypatch):
     """验证预览代理接口同时支持根目录文件、深层子目录资源及带 session_id 前缀的 URL"""
+    from routers.auth import _create_jwt
+
     WorkspaceToolExecutor.write_file(temp_ws, "index.html", "<html><head></head><body>Home</body></html>")
     WorkspaceToolExecutor.write_file(temp_ws, "css/theme.css", "body { background: #000; }")
-    os.environ["WORKSPACE_ROOT"] = temp_ws
+    monkeypatch.setenv("WORKSPACE_ROOT", temp_ws)
 
+    token = _create_jwt("preview-user-2", "preview2@genesis.local", "preview_user")
+    headers = {"Authorization": f"Bearer {token}"}
     client = TestClient(app)
 
     # 1. 直接访问根 index.html
-    r1 = client.get("/api/preview/index.html")
+    r1 = client.get("/api/preview/index.html", headers=headers)
     assert r1.status_code == 200
     assert "__genesis_preview_bridge__" in r1.text
 
     # 2. 访问多级子目录资源 css/theme.css
-    r2 = client.get("/api/preview/css/theme.css")
+    r2 = client.get("/api/preview/css/theme.css", headers=headers)
     assert r2.status_code == 200
     assert "background: #000" in r2.text
 
     # 3. 访问带虚拟 session_id 前缀的 index.html
     sid = str(uuid.uuid4())
-    r3 = client.get(f"/api/preview/{sid}/index.html")
+    r3 = client.get(f"/api/preview/{sid}/index.html", headers=headers)
     assert r3.status_code == 200
     assert "__genesis_preview_bridge__" in r3.text
 
     # 4. 访问带虚拟 session_id 前缀的子资源
-    r4 = client.get(f"/api/preview/{sid}/css/theme.css")
+    r4 = client.get(f"/api/preview/{sid}/css/theme.css", headers=headers)
     assert r4.status_code == 200
     assert "background: #000" in r4.text
 
@@ -757,18 +773,22 @@ def test_preview_bridge_circular_json_and_asset_safety():
     assert "catch" in PREVIEW_BRIDGE_SCRIPT
 
 
-def test_preview_api_root_routes(temp_ws):
+def test_preview_api_root_routes(temp_ws, monkeypatch):
     """验证 GET /api/preview 和 GET /api/preview/ 能直接返回 index.html 且带探针"""
-    WorkspaceToolExecutor.write_file(temp_ws, "index.html", "<html><head><title>Root</title></head><body>Root Page</body></html>")
-    os.environ["WORKSPACE_ROOT"] = temp_ws
+    from routers.auth import _create_jwt
 
+    WorkspaceToolExecutor.write_file(temp_ws, "index.html", "<html><head><title>Root</title></head><body>Root Page</body></html>")
+    monkeypatch.setenv("WORKSPACE_ROOT", temp_ws)
+
+    token = _create_jwt("preview-user-3", "preview3@genesis.local", "preview_user")
+    headers = {"Authorization": f"Bearer {token}"}
     client = TestClient(app)
-    r_empty = client.get("/api/preview")
+    r_empty = client.get("/api/preview", headers=headers)
     assert r_empty.status_code == 200
     assert "Root Page" in r_empty.text
     assert "__genesis_preview_bridge__" in r_empty.text
 
-    r_slash = client.get("/api/preview/")
+    r_slash = client.get("/api/preview/", headers=headers)
     assert r_slash.status_code == 200
     assert "Root Page" in r_slash.text
     assert "__genesis_preview_bridge__" in r_slash.text

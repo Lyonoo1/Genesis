@@ -259,47 +259,6 @@ async def _handle_find_by_name(
 
 
 @tool_registry.register(
-    name="workspace__dispatch_subagent",
-    mutating=False,
-    requires_approval=False,
-    timeout_sec=120.0,
-    supports_bridge=False,
-)
-async def _handle_dispatch_subagent(
-    workspace_root: str,
-    tc_args: dict[str, Any],
-    user_id: Optional[str] = None,
-    **kwargs: Any,
-) -> dict[str, Any]:
-    from services.subagent_runner import subagent_runner
-    from services.agent_guard import resolve_effective_model_credentials
-
-    agent_type = str(tc_args.get("agent_type", "explore"))
-    task_prompt = str(tc_args.get("task_prompt", ""))
-    resolved = resolve_effective_model_credentials(
-        user_id=user_id,
-        model=str(kwargs.get("model") or "gpt-4o"),
-        api_key=kwargs.get("api_key"),
-        base_url=kwargs.get("base_url"),
-        provider=kwargs.get("provider"),
-    )
-    final_result: Optional[dict[str, Any]] = None
-    async for chunk in subagent_runner.run(
-        workspace_root=workspace_root,
-        agent_type=agent_type,
-        task_prompt=task_prompt,
-        model=resolved["model"],
-        api_key=resolved["api_key"],
-        base_url=resolved["base_url"],
-        provider=resolved["provider"],
-        max_steps=12,
-    ):
-        if chunk.get("type") == "result":
-            final_result = chunk.get("data")
-    return final_result or {"success": False, "error": "子代理未返回有效结果"}
-
-
-@tool_registry.register(
     name="workspace__write_file",
     mutating=True,
     requires_approval=False,
@@ -383,6 +342,7 @@ async def _handle_delete_file(
 async def _handle_execute_command(
     workspace_root: str,
     tc_args: dict[str, Any],
+    user_id: Optional[str] = None,
     session_id: Optional[str] = None,
     controller: Optional["PreemptiveController"] = None,
     **kwargs: Any,
@@ -395,6 +355,7 @@ async def _handle_execute_command(
         is_background=tc_args.get("is_background"),
         session_id=str(session_id) if session_id else None,
         on_stdout=on_stdout,
+        owner_user_id=str(user_id) if user_id else None,
     )
     if inspect.isawaitable(cmd_res):
         return await cmd_res
@@ -404,17 +365,33 @@ async def _handle_execute_command(
 @tool_registry.register(
     name="workspace__stop_process",
     mutating=True,
-    requires_approval=False,
+    requires_approval=True,
     timeout_sec=10.0,
     supports_bridge=True,
 )
 async def _handle_stop_process(
     workspace_root: str,
     tc_args: dict[str, Any],
+    user_id: Optional[str] = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     pid_val = int(tc_args.get("pid", 0))
-    ok = WorkspaceToolExecutor.stop_background_process(pid_val)
+    try:
+        ok = WorkspaceToolExecutor.stop_background_process(
+            pid_val, owner_user_id=str(user_id) if user_id else None
+        )
+    except PermissionError as exc:
+        return {
+            "success": False,
+            "pid": pid_val,
+            "error": str(exc),
+        }
+    if not ok:
+        return {
+            "success": False,
+            "pid": pid_val,
+            "error": f"未找到受托管的后台进程 (PID: {pid_val})",
+        }
     return {
         "success": ok,
         "pid": pid_val,
@@ -821,10 +798,31 @@ class AgentStateMachine:
     }
 
     _active_machines: dict[str, "AgentStateMachine"] = {}
+    _MAX_ACTIVE_MACHINES: int = 256
 
     @classmethod
     def get_active(cls, session_id: str) -> Optional["AgentStateMachine"]:
         return cls._active_machines.get(str(session_id))
+
+    @classmethod
+    def unregister_active(
+        cls, session_id: str, machine: Optional["AgentStateMachine"] = None
+    ) -> None:
+        sid = str(session_id)
+        current = cls._active_machines.get(sid)
+        if current is None:
+            return
+        if machine is None or current is machine:
+            cls._active_machines.pop(sid, None)
+
+    @classmethod
+    def _register_active(cls, session_id: str, machine: "AgentStateMachine") -> None:
+        sid = str(session_id)
+        cls._active_machines.pop(sid, None)
+        cls._active_machines[sid] = machine
+        while len(cls._active_machines) > cls._MAX_ACTIVE_MACHINES:
+            oldest_key = next(iter(cls._active_machines))
+            cls._active_machines.pop(oldest_key, None)
 
     def __init__(
         self,
@@ -836,7 +834,7 @@ class AgentStateMachine:
         emitter: Optional[EnvelopeEmitter] = None,
     ) -> None:
         self.session_id: str = str(session_id)
-        AgentStateMachine._active_machines[self.session_id] = self
+        AgentStateMachine._register_active(self.session_id, self)
         self.mode: AgentRunMode = (
             mode if isinstance(mode, AgentRunMode) else AgentRunMode(str(mode or "act"))
         )
@@ -920,15 +918,15 @@ class AgentStateMachine:
         tool_name: str,
         tool_args: Optional[dict[str, Any]] = None,
     ) -> bool:
-        """判定工具是否具有副作用/修改属性"""
+        """判定工具是否具有副作用/修改属性（含可写/命令型子代理派发）"""
         if tool_name == "agent__ask_user":
             return False
 
         reg_tool = self.tool_registry.get(tool_name)
         if reg_tool is not None:
-            if reg_tool.name == "workspace__dispatch_subagent":
-                agent_type = str((tool_args or {}).get("agent_type", "explore")).lower()
-                return agent_type != "explore"
+            if reg_tool.name == "workspace__spawn_agent":
+                mode = str((tool_args or {}).get("mode", "explore")).lower()
+                return mode != "explore"
             return reg_tool.mutating
 
         kind, _, method = ToolAdapter.parse_namespaced_tool(tool_name)
@@ -940,11 +938,12 @@ class AgentStateMachine:
                 "list_dir",
                 "grep_search",
                 "find_by_name",
-                "dispatch_subagent",
+                "spawn_agent",
+                "wait_agent",
             }
-            if method == "dispatch_subagent":
-                agent_type = str((tool_args or {}).get("agent_type", "explore")).lower()
-                return agent_type != "explore"
+            if method == "spawn_agent":
+                mode = str((tool_args or {}).get("mode", "explore")).lower()
+                return mode != "explore"
             return method not in read_only_methods
         return True
 
@@ -1009,16 +1008,17 @@ class AgentStateMachine:
         step: int = 1,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """统一执行层：执行 Plan Mode 只读硬门控、Bridge 路由、声明式工具调用与微秒级抢占保护"""
+        """统一执行层：执行 Plan Mode 只读硬门控、统一安全管线前置校验、Bridge 路由、声明式工具调用与微秒级抢占保护"""
         args = tool_args if isinstance(tool_args, dict) else {}
         active_controller = controller or self.controller
         effective_session_id = str(session_id or self.session_id)
 
-        # 1. Plan Mode 硬门控：处于 PLANNING 状态或 plan 模式时拦截一切 mutating=True 工具
-        if (
+        # 1. Plan Mode 硬门控：处于 PLANNING 状态或 plan 模式时拦截一切 mutating=True 工具（含可写/命令型子代理）
+        is_plan_mode = (
             self.state == AgentLifecycleState.PLANNING
             or self.mode == AgentRunMode.PLAN
-        ) and self.is_tool_mutating(tool_name, args):
+        )
+        if is_plan_mode and self.is_tool_mutating(tool_name, args):
             logger.info(
                 "[PlanModeGate] 会话 [%s] 在 PLANNING 模式下拦截写工具调用: %s",
                 effective_session_id,
@@ -1027,6 +1027,34 @@ class AgentStateMachine:
             return {
                 "success": False,
                 "error": self.PLAN_MODE_REJECT_MESSAGE,
+            }
+
+        # 1b. 统一安全执行网关前置守卫（硬拒绝黑名单、跨会话 write_stdin、受限系统目录）
+        from services.tool_execution_pipeline import (
+            ToolExecutionContext,
+            tool_execution_pipeline,
+        )
+
+        pipeline_ctx = ToolExecutionContext(
+            user_id=user_id,
+            session_id=effective_session_id,
+            workspace_root=workspace_root,
+            is_plan_mode=is_plan_mode,
+            is_subagent=False,
+        )
+        allowed, deny_reason = tool_execution_pipeline.preflight_check(
+            tool_name, args, pipeline_ctx
+        )
+        if not allowed:
+            logger.warning(
+                "[ToolPipeline] 会话 [%s] 拦截高危/越权工具调用 %s: %s",
+                effective_session_id,
+                tool_name,
+                deny_reason,
+            )
+            return {
+                "success": False,
+                "error": deny_reason or "安全策略拦截",
             }
 
         # 2. 在 ACT 模式下更新状态为 EXECUTING_TOOLS
@@ -1100,7 +1128,7 @@ class AgentStateMachine:
 
                 mgr = mcp_client_manager or default_mcp_manager
                 return await mgr.call_tool(
-                    config=tool_meta["server"],
+                    connection=tool_meta["server"],
                     tool_name=tool_meta["raw_name"],
                     arguments=args,
                 )

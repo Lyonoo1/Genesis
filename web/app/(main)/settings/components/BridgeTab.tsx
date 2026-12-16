@@ -13,8 +13,6 @@ import {
   Eye,
   EyeOff,
   Laptop,
-  CheckCircle2,
-  AlertCircle,
 } from "lucide-react";
 import { getAuthToken, getBasePath } from "@/lib/api/client";
 import { fetchBridgeStatusApi, BridgeMetadata } from "@/lib/api/bridge";

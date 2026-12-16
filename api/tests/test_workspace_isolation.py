@@ -176,11 +176,19 @@ def test_preview_and_terminal_block_source_fallback_in_prod(client, monkeypatch,
     assert term_ws != Path("/app")
     assert term_ws.is_relative_to(sandbox_dir.resolve() / "workspaces")
 
-    # 预览接口禁止通过 ?workspace=<api_root> 或默认路径读取后端源码
-    res_default = client.get("/api/preview/core/config.py")
+    # 预览接口未认证直接返回 401
+    assert client.get("/api/preview/core/config.py").status_code == 401
+
+    # 携带合法认证后，预览接口仍禁止通过 ?workspace=<api_root> 或默认路径读取后端源码
+    from routers.auth import _create_jwt
+
+    token = _create_jwt("prod-user-001", "prod@genesis.local", "prod_user")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    res_default = client.get("/api/preview/core/config.py", headers=headers)
     assert res_default.status_code in (403, 404)
 
-    res_override = client.get(f"/api/preview/core/config.py?workspace={api_root}")
+    res_override = client.get(f"/api/preview/core/config.py?workspace={api_root}", headers=headers)
     assert res_override.status_code in (403, 404)
 
 

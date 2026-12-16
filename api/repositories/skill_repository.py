@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from typing import Any, Optional
 from uuid import UUID
 import uuid
@@ -10,9 +12,13 @@ from core.sqlite_db import (
     db_get_installed_skill_by_id,
     db_get_installed_skill_by_name,
     db_insert_installed_skill,
+    db_bulk_upsert_installed_skills,
     db_update_installed_skill_auto_trigger,
     db_delete_installed_skill,
+    run_db,
 )
+
+logger = logging.getLogger("genesis.repo.skill")
 
 
 class SkillRepository:
@@ -26,76 +32,75 @@ class SkillRepository:
         if self._client is None and settings.has_active_supabase:
             try:
                 from core.database import get_supabase_client
+
                 self._client = get_supabase_client()
             except Exception:
+                logger.warning("初始化 Supabase 客户端失败，已降级本地 SQLite", exc_info=True)
                 self._client = None
         return self._client
 
     async def list_by_user(self, user_id: str) -> list[dict[str, Any]]:
         """获取当前用户已安装的全部 Skill 清单"""
-        skills = db_list_installed_skills(str(user_id))
+        skills = await run_db(db_list_installed_skills, str(user_id))
         if skills:
             return skills
 
         if self.client:
             try:
-                res = (
-                    self.client.table("installed_skills")
+                res = await asyncio.to_thread(
+                    lambda: self.client.table("installed_skills")
                     .select("*")
                     .eq("user_id", str(user_id))
                     .order("installed_at", desc=True)
                     .execute()
                 )
                 if res.data:
-                    for s in res.data:
-                        db_insert_installed_skill(s)
+                    await run_db(db_bulk_upsert_installed_skills, res.data)
                     return res.data
             except Exception:
-                pass
+                logger.warning("同步云端已安装技能列表失败", exc_info=True)
         return skills
 
     async def get_by_id(self, user_id: str, skill_id: UUID) -> Optional[dict[str, Any]]:
         """根据技能 ID 与用户 ID 查询 Skill 详情"""
-        skill = db_get_installed_skill_by_id(str(user_id), str(skill_id))
+        skill = await run_db(db_get_installed_skill_by_id, str(user_id), str(skill_id))
         if skill:
             return skill
 
         if self.client:
             try:
-                res = (
-                    self.client.table("installed_skills")
+                res = await asyncio.to_thread(
+                    lambda: self.client.table("installed_skills")
                     .select("*")
                     .eq("id", str(skill_id))
                     .eq("user_id", str(user_id))
                     .execute()
                 )
                 if res.data:
-                    db_insert_installed_skill(res.data[0])
-                    return res.data[0]
+                    return await run_db(db_insert_installed_skill, res.data[0])
             except Exception:
-                pass
+                logger.warning("拉取云端技能 [%s] 失败", skill_id, exc_info=True)
         return None
 
     async def get_by_name(self, user_id: str, name: str) -> Optional[dict[str, Any]]:
         """根据技能唯一名称查询"""
-        skill = db_get_installed_skill_by_name(str(user_id), name)
+        skill = await run_db(db_get_installed_skill_by_name, str(user_id), name)
         if skill:
             return skill
 
         if self.client:
             try:
-                res = (
-                    self.client.table("installed_skills")
+                res = await asyncio.to_thread(
+                    lambda: self.client.table("installed_skills")
                     .select("*")
                     .eq("name", name)
                     .eq("user_id", str(user_id))
                     .execute()
                 )
                 if res.data:
-                    db_insert_installed_skill(res.data[0])
-                    return res.data[0]
+                    return await run_db(db_insert_installed_skill, res.data[0])
             except Exception:
-                pass
+                logger.warning("按名称拉取云端技能 [%s] 失败", name, exc_info=True)
         return None
 
     async def install(
@@ -116,17 +121,20 @@ class SkillRepository:
             "name": skill_in.name,
             "version": skill_in.version,
             "storage_path": skill_in.storage_path,
+            "local_dir": getattr(skill_in, "local_dir", None),
             "manifest": skill_in.manifest.model_dump(),
             "auto_trigger": skill_in.auto_trigger,
         }
 
-        saved = db_insert_installed_skill(payload)
+        saved = await run_db(db_insert_installed_skill, payload)
 
         if self.client:
             try:
-                self.client.table("installed_skills").insert(payload).execute()
+                await asyncio.to_thread(
+                    lambda: self.client.table("installed_skills").insert(payload).execute()
+                )
             except Exception:
-                pass
+                logger.warning("同步写入云端已安装技能 [%s] 失败", sid, exc_info=True)
 
         return saved
 
@@ -141,17 +149,24 @@ class SkillRepository:
                 message="指定的技能不存在",
             )
 
-        updated = db_update_installed_skill_auto_trigger(
-            str(user_id), str(skill_id), auto_trigger
+        updated = await run_db(
+            db_update_installed_skill_auto_trigger,
+            str(user_id),
+            str(skill_id),
+            auto_trigger,
         )
 
         if self.client:
             try:
-                self.client.table("installed_skills").update(
-                    {"auto_trigger": auto_trigger}
-                ).eq("id", str(skill_id)).eq("user_id", str(user_id)).execute()
+                await asyncio.to_thread(
+                    lambda: self.client.table("installed_skills")
+                    .update({"auto_trigger": auto_trigger})
+                    .eq("id", str(skill_id))
+                    .eq("user_id", str(user_id))
+                    .execute()
+                )
             except Exception:
-                pass
+                logger.warning("同步更新云端技能 [%s] 触发开关失败", skill_id, exc_info=True)
 
         return updated or skill
 
@@ -164,14 +179,19 @@ class SkillRepository:
                 message="指定的技能不存在",
             )
 
-        db_delete_installed_skill(str(user_id), str(skill_id))
+        await run_db(db_delete_installed_skill, str(user_id), str(skill_id))
 
         if self.client:
             try:
-                self.client.table("installed_skills").delete().eq(
-                    "id", str(skill_id)
-                ).eq("user_id", str(user_id)).execute()
+                await asyncio.to_thread(
+                    lambda: self.client.table("installed_skills")
+                    .delete()
+                    .eq("id", str(skill_id))
+                    .eq("user_id", str(user_id))
+                    .execute()
+                )
             except Exception:
-                pass
+                logger.warning("同步删除云端技能 [%s] 失败", skill_id, exc_info=True)
 
         return True
+

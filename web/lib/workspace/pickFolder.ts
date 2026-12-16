@@ -1,3 +1,5 @@
+import { getElectronAPI, isElectronDesktop } from "@/lib/env";
+
 export interface PickedFolder {
   name: string;
   path?: string; // 桌面端原生绝对物理路径 (如 /Users/xxx/project 或 C:\xxx\project)
@@ -11,13 +13,13 @@ export interface PickedFolder {
  */
 export async function pickFolder(): Promise<PickedFolder | null> {
   // 1. Electron 桌面端原生 OS 选择框
+  const electronAPI = getElectronAPI();
   if (
-    typeof window !== "undefined" &&
-    (window as any).electronAPI &&
-    typeof (window as any).electronAPI.selectDirectory === "function"
+    isElectronDesktop() &&
+    typeof electronAPI?.selectDirectory === "function"
   ) {
     try {
-      const res = await (window as any).electronAPI.selectDirectory();
+      const res = await electronAPI.selectDirectory();
       if (!res || !res.path) return null;
       return {
         name: res.name || res.path.split(/[\\/]/).pop() || "workspace",
@@ -46,8 +48,12 @@ export async function pickFolder(): Promise<PickedFolder | null> {
           handle,
         };
       }
-    } catch (err: any) {
-      if (err?.name !== "AbortError") {
+    } catch (err: unknown) {
+      const errName =
+        err && typeof err === "object" && "name" in err
+          ? String((err as { name?: unknown }).name)
+          : "";
+      if (errName !== "AbortError") {
         console.warn("[pickFolder] showDirectoryPicker error:", err);
       }
       return null;

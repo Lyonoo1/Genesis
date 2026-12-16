@@ -2,10 +2,16 @@
 
 import React, { useState } from "react";
 import { User, Check } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useSettingsStore } from "@/stores/useSettingsStore";
 
 export function ProfileTab() {
-  const { profile, updateProfileSettings } = useSettingsStore();
+  const { profile, updateProfileSettings } = useSettingsStore(
+    useShallow((s) => ({
+      profile: s.profile,
+      updateProfileSettings: s.updateProfileSettings,
+    }))
+  );
   const [name, setName] = useState(profile.name);
   const [email, setEmail] = useState(profile.email);
   const [saved, setSaved] = useState(false);

@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import asynccontextmanager
 import json
 import logging
 from dataclasses import dataclass
@@ -5,9 +7,17 @@ from typing import Any, AsyncGenerator, Optional
 import httpx
 
 from core.config import settings
+from core.crypto import is_masked_placeholder
 from core.exceptions import AppException, ErrorCode
+from core.ssrf_guard import validate_outbound_url
+from services.agent_guard import extract_url_origin
 
 logger = logging.getLogger("genesis.llm_adapter")
+
+# 记录原始 httpx.AsyncClient 类引用，用于自动兼容测试中的 monkeypatch.setattr(httpx, "AsyncClient", ...)
+_REAL_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+_RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
+_MAX_STREAM_RETRIES = 3
 
 
 @dataclass
@@ -38,6 +48,125 @@ class LLMAdapter:
         self.openai_base = openai_base or settings.OPENAI_BASE_URL
         self.anthropic_key = anthropic_key or settings.ANTHROPIC_API_KEY
         self.anthropic_base = anthropic_base or settings.ANTHROPIC_BASE_URL
+        self._shared_client: Optional[httpx.AsyncClient] = None
+        self._shared_client_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    @staticmethod
+    def _build_default_timeout() -> httpx.Timeout:
+        return httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0)
+
+    @staticmethod
+    def _build_default_limits() -> httpx.Limits:
+        return httpx.Limits(max_connections=100, max_keepalive_connections=20)
+
+    @asynccontextmanager
+    async def _borrow_client(self, timeout: Optional[float] = None):
+        """获取复用的长连接池客户端；当测试 monkeypatch httpx.AsyncClient 时自动回退短生命周期上下文。"""
+        if httpx.AsyncClient is not _REAL_HTTPX_ASYNC_CLIENT:
+            client_timeout: Any = timeout if timeout is not None else self._build_default_timeout()
+            async with httpx.AsyncClient(timeout=client_timeout, follow_redirects=False) as tmp:
+                yield tmp
+            return
+
+        if timeout is not None:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as tmp:
+                yield tmp
+            return
+
+        loop = asyncio.get_running_loop()
+        if (
+            self._shared_client is None
+            or self._shared_client.is_closed
+            or self._shared_client_loop is not loop
+        ):
+            if self._shared_client is not None and not self._shared_client.is_closed:
+                try:
+                    await self._shared_client.aclose()
+                except Exception:
+                    pass
+            self._shared_client = httpx.AsyncClient(
+                timeout=self._build_default_timeout(),
+                limits=self._build_default_limits(),
+                follow_redirects=False,
+            )
+            self._shared_client_loop = loop
+        yield self._shared_client
+
+    async def aclose(self) -> None:
+        """应用停机时释放全局共享 HTTP 连接池"""
+        if self._shared_client is not None and not self._shared_client.is_closed:
+            try:
+                await self._shared_client.aclose()
+            except Exception as exc:
+                logger.debug("关闭 LLMAdapter 连接池异常: %s", exc)
+        self._shared_client = None
+        self._shared_client_loop = None
+
+    @staticmethod
+    def _should_use_anthropic_protocol(provider: Optional[str], model: str) -> bool:
+        """协议路由：显式 provider 优先，防止 OpenRouter 等 OpenAI 兼容网关调用 Claude 模型时误走 /messages。"""
+        norm_provider = (provider or "").strip().lower()
+        if norm_provider:
+            return norm_provider in ("anthropic", "claude")
+        return "claude" in (model or "").lower()
+
+    @staticmethod
+    def _compute_retry_delay(attempt: int, retry_after: Optional[str] = None) -> float:
+        if retry_after:
+            try:
+                parsed = float(retry_after.strip())
+                if parsed >= 0:
+                    return min(parsed, 10.0)
+            except (ValueError, TypeError):
+                pass
+        return min(0.5 * (2 ** attempt), 8.0)
+
+    @staticmethod
+    def _format_stream_error(err_obj: Any, prefix: str = "模型上游流式错误") -> str:
+        if isinstance(err_obj, dict):
+            err_type = err_obj.get("type") or err_obj.get("code") or ""
+            err_msg = err_obj.get("message") or json.dumps(err_obj, ensure_ascii=False)
+            return f"{prefix} ({err_type}): {err_msg}" if err_type else f"{prefix}: {err_msg}"
+        return f"{prefix}: {err_obj}"
+
+    @staticmethod
+    def _resolve_outbound_credentials(
+        api_key: Optional[str],
+        base_url: Optional[str],
+        default_key: Optional[str],
+        default_base: str,
+    ) -> tuple[Optional[str], str]:
+        """严格隔离服务端默认环境变量密钥，严禁将默认密钥发往不同源的自定义 base_url。"""
+        raw_key = (api_key or "").strip()
+        cleaned_key = None if (not raw_key or is_masked_placeholder(raw_key)) else raw_key
+        explicit_base = (base_url or "").strip() or None
+        active_base = explicit_base or default_base
+
+        if cleaned_key:
+            return cleaned_key, active_base
+
+        # 仅当未显式指定 base_url，或显式 base_url 与服务端默认 base_url 同源时，才允许回退环境变量密钥
+        if explicit_base is None:
+            return (default_key or "").strip() or None, active_base
+
+        req_origin = extract_url_origin(explicit_base)
+        default_origin = extract_url_origin(default_base)
+        if req_origin is not None and default_origin is not None and req_origin == default_origin:
+            return (default_key or "").strip() or None, active_base
+
+        return None, active_base
+
+    @staticmethod
+    def _validate_custom_outbound_base(base_url: Optional[str], default_base: str) -> None:
+        """若存在自定义/DB 回查的 base_url 且与受信任默认上游不同源，发起出站前强制执行 SSRF 校验。"""
+        explicit_base = (base_url or "").strip()
+        if not explicit_base:
+            return
+        req_origin = extract_url_origin(explicit_base)
+        default_origin = extract_url_origin(default_base)
+        if req_origin is not None and default_origin is not None and req_origin == default_origin:
+            return
+        validate_outbound_url(explicit_base, allow_localhost_if_configured=True)
 
     async def stream_chat(
         self,
@@ -51,7 +180,7 @@ class LLMAdapter:
         provider: Optional[str] = None,
     ) -> AsyncGenerator[StreamChunk, None]:
         """统一流式入口：支持动态用户传入密钥与 Base URL"""
-        is_anthropic = provider == "anthropic" or "claude" in model.lower()
+        is_anthropic = self._should_use_anthropic_protocol(provider, model)
 
         if is_anthropic:
             async for chunk in self._stream_anthropic(
@@ -87,14 +216,20 @@ class LLMAdapter:
         base_url: Optional[str] = None,
     ) -> AsyncGenerator[StreamChunk, None]:
         """处理 OpenAI 兼容规范的流式响应 (OpenAI, DeepSeek, Qwen, Ollama 等)"""
-        active_key = api_key or self.openai_key
-        active_base = base_url or self.openai_base
+        active_key, active_base = self._resolve_outbound_credentials(
+            api_key=api_key,
+            base_url=base_url,
+            default_key=self.openai_key,
+            default_base=self.openai_base,
+        )
 
         if not active_key:
             raise AppException(
                 code=ErrorCode.VALIDATION_ERROR,
                 message="未配置有效 API Key，请在模型配置面板中填入你的 API Key",
             )
+
+        self._validate_custom_outbound_base(base_url, self.openai_base)
 
         headers = {
             "Authorization": f"Bearer {active_key}",
@@ -165,108 +300,182 @@ class LLMAdapter:
 
         # 内存中工具参数聚合缓冲区: tool_index -> {"id": ..., "name": ..., "raw_args": ...}
         tool_call_buffers: dict[int, dict[str, Any]] = {}
+        id_to_index: dict[str, int] = {}
+        last_tool_index: int = -1
         finish_reason = "stop"
         input_tokens = 0
         output_tokens = 0
 
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            try:
-                async with client.stream("POST", url, json=payload, headers=headers) as response:
-                    if response.status_code != 200:
-                        err_bytes = await response.aread()
-                        err_text = err_bytes.decode("utf-8", errors="replace")
+        async with self._borrow_client() as client:
+            for attempt in range(_MAX_STREAM_RETRIES + 1):
+                received_any_frame = False
+                should_retry = False
+                retry_delay = 0.0
+                try:
+                    async with client.stream("POST", url, json=payload, headers=headers) as response:
+                        if response.status_code != 200:
+                            err_bytes = await response.aread()
+                            err_text = err_bytes.decode("utf-8", errors="replace")
+                            if (
+                                response.status_code in _RETRYABLE_STATUS_CODES
+                                and attempt < _MAX_STREAM_RETRIES
+                            ):
+                                retry_after = getattr(response, "headers", {}).get("retry-after")
+                                retry_delay = self._compute_retry_delay(attempt, retry_after)
+                                logger.warning(
+                                    "OpenAI 上游返回可重试状态 HTTP %d，%.2fs 后第 %d 次重试",
+                                    response.status_code,
+                                    retry_delay,
+                                    attempt + 1,
+                                )
+                                should_retry = True
+                            else:
+                                raise AppException(
+                                    code=ErrorCode.INTERNAL_SERVER_ERROR,
+                                    message=f"大模型上游请求失败 (HTTP {response.status_code}): {err_text}",
+                                )
+                        else:
+                            async for line in response.aiter_lines():
+                                line = line.strip()
+                                if not line or not line.startswith("data:"):
+                                    continue
+                                raw_data = line[len("data:"):].strip()
+                                if raw_data == "[DONE]":
+                                    break
+
+                                try:
+                                    chunk = json.loads(raw_data)
+                                except json.JSONDecodeError:
+                                    continue
+
+                                received_any_frame = True
+
+                                # 处理流内错误事件（OpenRouter/代理层常在 HTTP 200 SSE 中返回 error 字段）
+                                if isinstance(chunk, dict) and chunk.get("error"):
+                                    raise AppException(
+                                        code=ErrorCode.INTERNAL_SERVER_ERROR,
+                                        message=self._format_stream_error(
+                                            chunk.get("error"), "大模型上游流式错误"
+                                        ),
+                                    )
+
+                                # 记录 Token 消耗 (stream_options)
+                                usage = chunk.get("usage")
+                                if usage:
+                                    input_tokens = usage.get("prompt_tokens", input_tokens)
+                                    output_tokens = usage.get("completion_tokens", output_tokens)
+
+                                choices = chunk.get("choices") or []
+                                if not choices:
+                                    continue
+
+                                choice = choices[0]
+                                delta = choice.get("delta") or {}
+                                reason = choice.get("finish_reason")
+                                if reason:
+                                    finish_reason = reason
+
+                                # 0. 深度思考增量 (DeepSeek R1 / o1 / Kimi 等)
+                                reasoning_delta = delta.get("reasoning_content") or delta.get("reasoning")
+                                if reasoning_delta:
+                                    yield StreamChunk(type="reasoning", text=reasoning_delta)
+
+                                # 1. 普通文本增量
+                                content_delta = delta.get("content")
+                                if content_delta:
+                                    yield StreamChunk(type="text", text=content_delta)
+
+                                # 2. 工具调用增量（兼容省略 index 的多并行 tool_call）
+                                tool_calls = delta.get("tool_calls")
+                                if tool_calls:
+                                    for tc in tool_calls:
+                                        raw_idx = tc.get("index")
+                                        raw_id = tc.get("id")
+                                        if raw_idx is not None:
+                                            index = int(raw_idx)
+                                        elif raw_id and raw_id in id_to_index:
+                                            index = id_to_index[raw_id]
+                                        elif raw_id:
+                                            index = (
+                                                max(tool_call_buffers.keys()) + 1
+                                                if tool_call_buffers
+                                                else 0
+                                            )
+                                        else:
+                                            index = last_tool_index if last_tool_index >= 0 else 0
+
+                                        last_tool_index = index
+                                        if raw_id:
+                                            id_to_index[raw_id] = index
+
+                                        if index not in tool_call_buffers:
+                                            tc_id = raw_id or f"call_{index}"
+                                            id_to_index[tc_id] = index
+                                            fn = tc.get("function") or {}
+                                            name = fn.get("name") or ""
+                                            tool_call_buffers[index] = {
+                                                "id": tc_id,
+                                                "name": name,
+                                                "raw_args": fn.get("arguments") or "",
+                                            }
+                                            yield StreamChunk(
+                                                type="tool_start",
+                                                tool_call_id=tc_id,
+                                                tool_name=name,
+                                            )
+                                        else:
+                                            # 累积参数
+                                            buf = tool_call_buffers[index]
+                                            fn = tc.get("function") or {}
+                                            arg_piece = fn.get("arguments") or ""
+                                            buf["raw_args"] += arg_piece
+                                            if fn.get("name"):
+                                                buf["name"] = fn["name"]
+                                            yield StreamChunk(
+                                                type="tool_delta",
+                                                tool_call_id=buf["id"],
+                                                text=arg_piece,
+                                            )
+                except httpx.RequestError as exc:
+                    if not received_any_frame and attempt < _MAX_STREAM_RETRIES:
+                        retry_delay = self._compute_retry_delay(attempt)
+                        logger.warning(
+                            "OpenAI 上游网络瞬断 (%s)，%.2fs 后第 %d 次重试",
+                            exc,
+                            retry_delay,
+                            attempt + 1,
+                        )
+                        should_retry = True
+                    else:
                         raise AppException(
                             code=ErrorCode.INTERNAL_SERVER_ERROR,
-                            message=f"大模型上游请求失败 (HTTP {response.status_code}): {err_text}",
+                            message=f"连接大模型上游异常: {str(exc)}",
                         )
 
-                    async for line in response.aiter_lines():
-                        line = line.strip()
-                        if not line or not line.startswith("data:"):
-                            continue
-                        raw_data = line[len("data:"):].strip()
-                        if raw_data == "[DONE]":
-                            break
+                if should_retry:
+                    await asyncio.sleep(retry_delay)
+                    continue
+                break
 
-                        try:
-                            chunk = json.loads(raw_data)
-                        except json.JSONDecodeError:
-                            continue
-
-                        # 记录 Token 消耗 (stream_options)
-                        usage = chunk.get("usage")
-                        if usage:
-                            input_tokens = usage.get("prompt_tokens", input_tokens)
-                            output_tokens = usage.get("completion_tokens", output_tokens)
-
-                        choices = chunk.get("choices") or []
-                        if not choices:
-                            continue
-
-                        choice = choices[0]
-                        delta = choice.get("delta") or {}
-                        reason = choice.get("finish_reason")
-                        if reason:
-                            finish_reason = reason
-
-                        # 0. 深度思考增量 (DeepSeek R1 / o1 / Kimi 等)
-                        reasoning_delta = delta.get("reasoning_content") or delta.get("reasoning")
-                        if reasoning_delta:
-                            yield StreamChunk(type="reasoning", text=reasoning_delta)
-
-                        # 1. 普通文本增量
-                        content_delta = delta.get("content")
-                        if content_delta:
-                            yield StreamChunk(type="text", text=content_delta)
-
-                        # 2. 工具调用增量
-                        tool_calls = delta.get("tool_calls")
-                        if tool_calls:
-                            for tc in tool_calls:
-                                index = tc.get("index", 0)
-                                if index not in tool_call_buffers:
-                                    tc_id = tc.get("id") or f"call_{index}"
-                                    fn = tc.get("function") or {}
-                                    name = fn.get("name") or ""
-                                    tool_call_buffers[index] = {
-                                        "id": tc_id,
-                                        "name": name,
-                                        "raw_args": fn.get("arguments") or "",
-                                    }
-                                    yield StreamChunk(
-                                        type="tool_start",
-                                        tool_call_id=tc_id,
-                                        tool_name=name,
-                                    )
-                                else:
-                                    # 累积参数
-                                    buf = tool_call_buffers[index]
-                                    fn = tc.get("function") or {}
-                                    arg_piece = fn.get("arguments") or ""
-                                    buf["raw_args"] += arg_piece
-                                    if fn.get("name"):
-                                        buf["name"] = fn["name"]
-                                    yield StreamChunk(
-                                        type="tool_delta",
-                                        tool_call_id=buf["id"],
-                                        text=arg_piece,
-                                    )
-
-            except httpx.RequestError as exc:
-                raise AppException(
-                    code=ErrorCode.INTERNAL_SERVER_ERROR,
-                    message=f"连接大模型上游异常: {str(exc)}",
-                )
-
-        # 3. 聚合结束：发送 tool_finish
-        for index, buf in tool_call_buffers.items():
-            args = {}
+        # 3. 聚合结束：严格校验工具参数 JSON，拒绝将截断/损坏的参数伪装为合法调用下发执行
+        for index in sorted(tool_call_buffers.keys()):
+            buf = tool_call_buffers[index]
+            args: dict[str, Any] = {}
             raw_args = buf["raw_args"].strip()
             if raw_args:
                 try:
-                    args = json.loads(raw_args)
-                except Exception:
-                    args = {"raw": raw_args}
+                    parsed_args = json.loads(raw_args)
+                    if not isinstance(parsed_args, dict):
+                        raise ValueError("tool arguments must be a JSON object")
+                    args = parsed_args
+                except Exception as parse_err:
+                    raise AppException(
+                        code=ErrorCode.INTERNAL_SERVER_ERROR,
+                        message=(
+                            f"工具 '{buf['name']}' 参数 JSON 不完整或解析失败 "
+                            f"(finish_reason={finish_reason}): {parse_err}"
+                        ),
+                    )
             yield StreamChunk(
                 type="tool_finish",
                 tool_call_id=buf["id"],
@@ -519,14 +728,20 @@ class LLMAdapter:
         base_url: Optional[str] = None,
     ) -> AsyncGenerator[StreamChunk, None]:
         """处理 Anthropic 原生 Messages 流式协议"""
-        active_key = api_key or self.anthropic_key
-        active_base = base_url or self.anthropic_base
+        active_key, active_base = self._resolve_outbound_credentials(
+            api_key=api_key,
+            base_url=base_url,
+            default_key=self.anthropic_key,
+            default_base=self.anthropic_base,
+        )
 
         if not active_key:
             raise AppException(
                 code=ErrorCode.VALIDATION_ERROR,
                 message="未检测到有效 ANTHROPIC_API_KEY，请在模型配置面板中填入你的 API Key",
             )
+
+        self._validate_custom_outbound_base(base_url, self.anthropic_base)
 
         headers = {
             "x-api-key": active_key,
@@ -565,103 +780,157 @@ class LLMAdapter:
         # Anthropic content blocks: index -> {"id": ..., "name": ..., "raw_json": ...}
         active_tool_blocks: dict[int, dict[str, Any]] = {}
 
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            try:
-                async with client.stream("POST", url, json=payload, headers=headers) as response:
-                    if response.status_code != 200:
-                        err_bytes = await response.aread()
-                        err_text = err_bytes.decode("utf-8", errors="replace")
-                        raise AppException(
-                            code=ErrorCode.INTERNAL_SERVER_ERROR,
-                            message=f"Anthropic 上游请求失败 (HTTP {response.status_code}): {err_text}",
-                        )
-
-                    async for line in response.aiter_lines():
-                        line = line.strip()
-                        if not line or not line.startswith("data:"):
-                            continue
-                        raw_data = line[len("data:"):].strip()
-
-                        try:
-                            event = json.loads(raw_data)
-                        except json.JSONDecodeError:
-                            continue
-
-                        event_type = event.get("type")
-
-                        if event_type == "message_start":
-                            msg = event.get("message") or {}
-                            usage = msg.get("usage") or {}
-                            cached_tokens = (usage.get("cache_read_input_tokens") or 0) + (usage.get("cache_creation_input_tokens") or 0)
-                            input_tokens = usage.get("input_tokens", input_tokens) + cached_tokens
-
-                        elif event_type == "content_block_start":
-                            index = event.get("index", 0)
-                            content_block = event.get("content_block") or {}
-                            if content_block.get("type") == "tool_use":
-                                t_id = content_block.get("id")
-                                t_name = content_block.get("name")
-                                active_tool_blocks[index] = {
-                                    "id": t_id,
-                                    "name": t_name,
-                                    "raw_json": "",
-                                }
-                                yield StreamChunk(
-                                    type="tool_start",
-                                    tool_call_id=t_id,
-                                    tool_name=t_name,
+        async with self._borrow_client() as client:
+            for attempt in range(_MAX_STREAM_RETRIES + 1):
+                received_any_frame = False
+                should_retry = False
+                retry_delay = 0.0
+                try:
+                    async with client.stream("POST", url, json=payload, headers=headers) as response:
+                        if response.status_code != 200:
+                            err_bytes = await response.aread()
+                            err_text = err_bytes.decode("utf-8", errors="replace")
+                            if (
+                                response.status_code in _RETRYABLE_STATUS_CODES
+                                and attempt < _MAX_STREAM_RETRIES
+                            ):
+                                retry_after = getattr(response, "headers", {}).get("retry-after")
+                                retry_delay = self._compute_retry_delay(attempt, retry_after)
+                                logger.warning(
+                                    "Anthropic 上游返回可重试状态 HTTP %d，%.2fs 后第 %d 次重试",
+                                    response.status_code,
+                                    retry_delay,
+                                    attempt + 1,
                                 )
+                                should_retry = True
+                            else:
+                                raise AppException(
+                                    code=ErrorCode.INTERNAL_SERVER_ERROR,
+                                    message=f"Anthropic 上游请求失败 (HTTP {response.status_code}): {err_text}",
+                                )
+                        else:
+                            async for line in response.aiter_lines():
+                                line = line.strip()
+                                if not line or not line.startswith("data:"):
+                                    continue
+                                raw_data = line[len("data:"):].strip()
 
-                        elif event_type == "content_block_delta":
-                            index = event.get("index", 0)
-                            delta = event.get("delta") or {}
-                            delta_type = delta.get("type")
-                            if delta_type == "text_delta":
-                                yield StreamChunk(type="text", text=delta.get("text"))
-                            elif delta_type == "thinking_delta":
-                                yield StreamChunk(type="reasoning", text=delta.get("thinking"))
-                            elif delta_type == "input_json_delta":
-                                piece = delta.get("partial_json", "")
-                                if index in active_tool_blocks:
-                                    active_tool_blocks[index]["raw_json"] += piece
-                                    yield StreamChunk(
-                                        type="tool_delta",
-                                        tool_call_id=active_tool_blocks[index]["id"],
-                                        text=piece,
+                                try:
+                                    event = json.loads(raw_data)
+                                except json.JSONDecodeError:
+                                    continue
+
+                                received_any_frame = True
+                                event_type = event.get("type")
+
+                                if event_type == "error":
+                                    raise AppException(
+                                        code=ErrorCode.INTERNAL_SERVER_ERROR,
+                                        message=self._format_stream_error(
+                                            event.get("error") or event,
+                                            "Anthropic 上游流式错误",
+                                        ),
                                     )
 
-                        elif event_type == "content_block_stop":
-                            index = event.get("index", 0)
-                            if index in active_tool_blocks:
-                                buf = active_tool_blocks[index]
-                                args = {}
-                                raw_json = buf["raw_json"].strip()
-                                if raw_json:
-                                    try:
-                                        args = json.loads(raw_json)
-                                    except Exception:
-                                        args = {"raw": raw_json}
-                                yield StreamChunk(
-                                    type="tool_finish",
-                                    tool_call_id=buf["id"],
-                                    tool_name=buf["name"],
-                                    arguments=args,
-                                )
+                                if event_type == "message_start":
+                                    msg = event.get("message") or {}
+                                    usage = msg.get("usage") or {}
+                                    cached_tokens = (usage.get("cache_read_input_tokens") or 0) + (
+                                        usage.get("cache_creation_input_tokens") or 0
+                                    )
+                                    input_tokens = usage.get("input_tokens", input_tokens) + cached_tokens
 
-                        elif event_type == "message_delta":
-                            delta = event.get("delta") or {}
-                            if delta.get("stop_reason") == "tool_use":
-                                finish_reason = "tool_calls"
-                            elif delta.get("stop_reason"):
-                                finish_reason = delta["stop_reason"]
-                            usage = event.get("usage") or {}
-                            output_tokens = usage.get("output_tokens", output_tokens)
+                                elif event_type == "content_block_start":
+                                    index = event.get("index", 0)
+                                    content_block = event.get("content_block") or {}
+                                    if content_block.get("type") == "tool_use":
+                                        t_id = content_block.get("id")
+                                        t_name = content_block.get("name")
+                                        active_tool_blocks[index] = {
+                                            "id": t_id,
+                                            "name": t_name,
+                                            "raw_json": "",
+                                        }
+                                        yield StreamChunk(
+                                            type="tool_start",
+                                            tool_call_id=t_id,
+                                            tool_name=t_name,
+                                        )
 
-            except httpx.RequestError as exc:
-                raise AppException(
-                    code=ErrorCode.INTERNAL_SERVER_ERROR,
-                    message=f"连接 Anthropic 上游异常: {str(exc)}",
-                )
+                                elif event_type == "content_block_delta":
+                                    index = event.get("index", 0)
+                                    delta = event.get("delta") or {}
+                                    delta_type = delta.get("type")
+                                    if delta_type == "text_delta":
+                                        yield StreamChunk(type="text", text=delta.get("text"))
+                                    elif delta_type == "thinking_delta":
+                                        yield StreamChunk(type="reasoning", text=delta.get("thinking"))
+                                    elif delta_type == "input_json_delta":
+                                        piece = delta.get("partial_json", "")
+                                        if index in active_tool_blocks:
+                                            active_tool_blocks[index]["raw_json"] += piece
+                                            yield StreamChunk(
+                                                type="tool_delta",
+                                                tool_call_id=active_tool_blocks[index]["id"],
+                                                text=piece,
+                                            )
+
+                                elif event_type == "content_block_stop":
+                                    index = event.get("index", 0)
+                                    if index in active_tool_blocks:
+                                        buf = active_tool_blocks[index]
+                                        args: dict[str, Any] = {}
+                                        raw_json = buf["raw_json"].strip()
+                                        if raw_json:
+                                            try:
+                                                parsed_args = json.loads(raw_json)
+                                                if not isinstance(parsed_args, dict):
+                                                    raise ValueError("tool input must be a JSON object")
+                                                args = parsed_args
+                                            except Exception as parse_err:
+                                                raise AppException(
+                                                    code=ErrorCode.INTERNAL_SERVER_ERROR,
+                                                    message=(
+                                                        f"Anthropic 工具 '{buf['name']}' 参数 JSON 不完整或解析失败: "
+                                                        f"{parse_err}"
+                                                    ),
+                                                )
+                                        yield StreamChunk(
+                                            type="tool_finish",
+                                            tool_call_id=buf["id"],
+                                            tool_name=buf["name"],
+                                            arguments=args,
+                                        )
+
+                                elif event_type == "message_delta":
+                                    delta = event.get("delta") or {}
+                                    if delta.get("stop_reason") == "tool_use":
+                                        finish_reason = "tool_calls"
+                                    elif delta.get("stop_reason"):
+                                        finish_reason = delta["stop_reason"]
+                                    usage = event.get("usage") or {}
+                                    output_tokens = usage.get("output_tokens", output_tokens)
+
+                except httpx.RequestError as exc:
+                    if not received_any_frame and attempt < _MAX_STREAM_RETRIES:
+                        retry_delay = self._compute_retry_delay(attempt)
+                        logger.warning(
+                            "Anthropic 上游网络瞬断 (%s)，%.2fs 后第 %d 次重试",
+                            exc,
+                            retry_delay,
+                            attempt + 1,
+                        )
+                        should_retry = True
+                    else:
+                        raise AppException(
+                            code=ErrorCode.INTERNAL_SERVER_ERROR,
+                            message=f"连接 Anthropic 上游异常: {str(exc)}",
+                        )
+
+                if should_retry:
+                    await asyncio.sleep(retry_delay)
+                    continue
+                break
 
         yield StreamChunk(
             type="finish",
@@ -681,14 +950,17 @@ class LLMAdapter:
         """测试用户配置的模型连通性并返回 (success, latency_ms, error_message)"""
         import time
         t0 = time.time()
-        is_anthropic = provider == "anthropic" or "claude" in model.lower()
+        validate_outbound_url(base_url, allow_localhost_if_configured=True)
+        raw_key = (api_key or "").strip()
+        cleaned_key = "" if is_masked_placeholder(raw_key) else raw_key
+        is_anthropic = self._should_use_anthropic_protocol(provider, model)
 
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with self._borrow_client(timeout=timeout) as client:
             try:
                 if is_anthropic:
                     url = f"{base_url.rstrip('/')}/messages"
                     headers = {
-                        "x-api-key": api_key,
+                        "x-api-key": cleaned_key,
                         "anthropic-version": "2023-06-01",
                         "content-type": "application/json",
                     }
@@ -701,7 +973,7 @@ class LLMAdapter:
                 else:
                     url = f"{base_url.rstrip('/')}/chat/completions"
                     headers = {
-                        "Authorization": f"Bearer {api_key}",
+                        "Authorization": f"Bearer {cleaned_key}",
                         "Content-Type": "application/json",
                     }
                     model_name = model.lower()

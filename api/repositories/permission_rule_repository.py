@@ -1,4 +1,6 @@
+import asyncio
 import hashlib
+import logging
 import os
 import sqlite3
 import sys
@@ -7,7 +9,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from core.sqlite_db import get_db_connection
+from core.config import settings
+from core.sqlite_db import get_db_connection, get_db_write_connection, run_db
+
+logger = logging.getLogger("genesis.repo.permission_rules")
 
 
 def compute_workspace_key(workspace_root: Optional[str]) -> tuple[str, str]:
@@ -24,7 +29,7 @@ def compute_workspace_key(workspace_root: Optional[str]) -> tuple[str, str]:
     else:
         try:
             real = os.path.realpath(raw)
-        except Exception:
+        except OSError:
             real = raw
         label = Path(real).name or real
         normalized = real.lower() if sys.platform in ("darwin", "win32") else real
@@ -33,7 +38,22 @@ def compute_workspace_key(workspace_root: Optional[str]) -> tuple[str, str]:
 
 
 class PermissionRuleRepository:
-    """工作区级权限规则持久化仓储（SQLite/PG 标准 SQL 兼容，先查后插无 PG 专有语法）。"""
+    """工作区级权限规则持久化仓储（SQLite 写锁事务 + Supabase 可选双模同步）。"""
+
+    def __init__(self, client: Optional[Any] = None):
+        self._client = client
+
+    @property
+    def client(self) -> Optional[Any]:
+        if self._client is None and settings.has_active_supabase:
+            try:
+                from core.database import get_supabase_client
+
+                self._client = get_supabase_client()
+            except Exception:
+                logger.warning("初始化 Supabase 客户端失败，权限规则降级本地 SQLite", exc_info=True)
+                self._client = None
+        return self._client
 
     def list_sync(
         self,
@@ -71,7 +91,23 @@ class PermissionRuleRepository:
         user_id: str,
         workspace_key: Optional[str] = None,
     ) -> list[dict[str, Any]]:
-        return self.list_sync(user_id, workspace_key)
+        rows = await run_db(self.list_sync, user_id, workspace_key)
+        if rows:
+            return rows
+        if self.client:
+            try:
+                def _fetch_cloud():
+                    q = self.client.table("permission_rules").select("*").eq("user_id", str(user_id))
+                    if workspace_key:
+                        q = q.eq("workspace_key", str(workspace_key))
+                    return q.order("created_at", desc=True).execute()
+
+                res = await asyncio.to_thread(_fetch_cloud)
+                if res.data:
+                    return res.data
+            except Exception:
+                logger.warning("同步云端 permission_rules 失败", exc_info=True)
+        return rows
 
     def add_sync(
         self,
@@ -82,9 +118,8 @@ class PermissionRuleRepository:
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
         now = datetime.now(timezone.utc).isoformat()
-        with get_db_connection() as conn:
+        with get_db_write_connection() as conn:
             cursor = conn.cursor()
-            # 先查后插（兼容 SQLite 与 PostgreSQL，避免 ON CONFLICT 差异）
             cursor.execute(
                 """
                 SELECT id, user_id, workspace_key, workspace_label,
@@ -100,7 +135,6 @@ class PermissionRuleRepository:
                     "UPDATE permission_rules SET last_used_at = ?, workspace_label = ? WHERE id = ?",
                     (now, label or existing["workspace_label"], existing["id"]),
                 )
-                conn.commit()
                 res = dict(existing)
                 res["last_used_at"] = now
                 return res
@@ -125,7 +159,6 @@ class PermissionRuleRepository:
                         now,
                     ),
                 )
-                conn.commit()
             except sqlite3.IntegrityError:
                 cursor.execute(
                     """
@@ -160,11 +193,21 @@ class PermissionRuleRepository:
         sig: str,
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
-        return self.add_sync(user_id, workspace_key, label, sig, session_id)
+        saved = await run_db(self.add_sync, user_id, workspace_key, label, sig, session_id)
+        if self.client:
+            try:
+                await asyncio.to_thread(
+                    lambda: self.client.table("permission_rules")
+                    .upsert(saved, on_conflict="user_id,workspace_key,scope_signature")
+                    .execute()
+                )
+            except Exception:
+                logger.warning("同步写入云端 permission_rules 失败", exc_info=True)
+        return saved
 
     def delete_sync(self, user_id: str, rule_id: str) -> Optional[str]:
         """删除单条规则，返回被删规则所属的 workspace_key（用于刷新缓存）。"""
-        with get_db_connection() as conn:
+        with get_db_write_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 "SELECT workspace_key FROM permission_rules WHERE id = ? AND user_id = ?",
@@ -178,18 +221,29 @@ class PermissionRuleRepository:
                 "DELETE FROM permission_rules WHERE id = ? AND user_id = ?",
                 (str(rule_id), str(user_id)),
             )
-            conn.commit()
             return ws_key
 
     async def delete(self, user_id: str, rule_id: str) -> Optional[str]:
-        return self.delete_sync(user_id, rule_id)
+        ws_key = await run_db(self.delete_sync, user_id, rule_id)
+        if ws_key and self.client:
+            try:
+                await asyncio.to_thread(
+                    lambda: self.client.table("permission_rules")
+                    .delete()
+                    .eq("id", str(rule_id))
+                    .eq("user_id", str(user_id))
+                    .execute()
+                )
+            except Exception:
+                logger.warning("同步删除云端 permission_rules [%s] 失败", rule_id, exc_info=True)
+        return ws_key
 
     def delete_by_workspace_sync(
         self,
         user_id: str,
         workspace_key: Optional[str] = None,
     ) -> int:
-        with get_db_connection() as conn:
+        with get_db_write_connection() as conn:
             cursor = conn.cursor()
             if workspace_key:
                 cursor.execute(
@@ -201,7 +255,6 @@ class PermissionRuleRepository:
                     "DELETE FROM permission_rules WHERE user_id = ?",
                     (str(user_id),),
                 )
-            conn.commit()
             return cursor.rowcount
 
     async def delete_by_workspace(
@@ -209,11 +262,23 @@ class PermissionRuleRepository:
         user_id: str,
         workspace_key: Optional[str] = None,
     ) -> int:
-        return self.delete_by_workspace_sync(user_id, workspace_key)
+        count = await run_db(self.delete_by_workspace_sync, user_id, workspace_key)
+        if self.client:
+            try:
+                def _del_cloud():
+                    q = self.client.table("permission_rules").delete().eq("user_id", str(user_id))
+                    if workspace_key:
+                        q = q.eq("workspace_key", str(workspace_key))
+                    return q.execute()
+
+                await asyncio.to_thread(_del_cloud)
+            except Exception:
+                logger.warning("同步清空云端 permission_rules 失败", exc_info=True)
+        return count
 
     def touch_sync(self, user_id: str, workspace_key: str, sig: str) -> None:
         now = datetime.now(timezone.utc).isoformat()
-        with get_db_connection() as conn:
+        with get_db_write_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 """
@@ -223,7 +288,7 @@ class PermissionRuleRepository:
                 """,
                 (now, str(user_id), str(workspace_key), str(sig)),
             )
-            conn.commit()
 
 
 permission_rule_repository = PermissionRuleRepository()
+

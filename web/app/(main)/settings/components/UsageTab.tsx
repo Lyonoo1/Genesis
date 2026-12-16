@@ -7,9 +7,9 @@ import { useSessionStore } from "@/stores/useSessionStore";
 import { useModelConfigStore } from "@/stores/useModelConfigStore";
 
 export function UsageTab() {
-  const { profile } = useSettingsStore();
-  const { sessions } = useSessionStore();
-  const { models } = useModelConfigStore();
+  const profile = useSettingsStore((s) => s.profile);
+  const sessions = useSessionStore((s) => s.sessions);
+  const models = useModelConfigStore((s) => s.models);
 
   return (
     <div className="space-y-8 max-w-4xl">

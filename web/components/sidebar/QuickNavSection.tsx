@@ -2,13 +2,20 @@
 
 import React from "react";
 import { useRouter, usePathname } from "next/navigation";
-import { SquarePen, AtSign } from "lucide-react";
+import { SquarePen, AtSign, Plus } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useSessionStore } from "@/stores/useSessionStore";
 
 export function QuickNavSection() {
   const router = useRouter();
   const pathname = usePathname();
-  const { createSession, setActiveProjectId, activeSessionId } = useSessionStore();
+  const { createSession, setActiveProjectId, activeSessionId } = useSessionStore(
+    useShallow((s) => ({
+      createSession: s.createSession,
+      setActiveProjectId: s.setActiveProjectId,
+      activeSessionId: s.activeSessionId,
+    }))
+  );
 
   const isNewChatActive = pathname === "/chat" && !activeSessionId;
 
@@ -21,38 +28,33 @@ export function QuickNavSection() {
   };
 
   return (
-    <div className="px-2 py-1 space-y-0.5 select-none flex-shrink-0">
-      {/* 1. 新对话 */}
+    <div className="px-2 pt-2 pb-1 space-y-0.5 select-none flex-shrink-0">
       <button
         type="button"
         onClick={handleNewChat}
-        className={`w-full flex items-center justify-between px-2.5 h-8 rounded-lg text-xs font-medium transition-colors ${
+        className={`w-full flex items-center justify-between px-2.5 h-7 rounded-ctrl text-xs font-medium transition-colors cursor-pointer ${
           isNewChatActive
-            ? "bg-[#373839] text-white shadow-sm"
-            : "text-[#ECECED] hover:bg-white/[0.06]"
+            ? "bg-active text-fg-primary"
+            : "text-fg-secondary hover:bg-hover hover:text-fg-primary"
         }`}
       >
-        <div className="flex items-center gap-2.5">
-          <SquarePen className="w-3.5 h-3.5 text-[#ECECED]" />
+        <div className="flex items-center gap-2">
+          <SquarePen className="w-3.5 h-3.5 text-fg-muted" />
           <span>新对话</span>
         </div>
-        <span className="w-4 h-4 rounded-full flex items-center justify-center text-[#8E8E93] hover:text-white transition-colors">
-          +
-        </span>
+        <Plus className="w-3.5 h-3.5 text-fg-muted" />
       </button>
 
-
-      {/* 4. @ 插件 */}
       <button
         type="button"
         onClick={() => router.push("/marketplace")}
-        className={`w-full flex items-center gap-2.5 px-2.5 h-8 rounded-lg text-xs font-medium transition-colors ${
+        className={`w-full flex items-center gap-2 px-2.5 h-7 rounded-ctrl text-xs font-medium transition-colors cursor-pointer ${
           pathname.startsWith("/marketplace")
-            ? "bg-[#373839] text-white shadow-sm"
-            : "text-[#ECECED] hover:bg-white/[0.06]"
+            ? "bg-active text-fg-primary"
+            : "text-fg-secondary hover:bg-hover hover:text-fg-primary"
         }`}
       >
-        <AtSign className="w-3.5 h-3.5 text-[#ECECED]" />
+        <AtSign className="w-3.5 h-3.5 text-fg-muted" />
         <span>插件</span>
       </button>
     </div>

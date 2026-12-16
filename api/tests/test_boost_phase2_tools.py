@@ -596,13 +596,20 @@ async def test_revert_files_endpoint(temp_ws):
     orig_ws = os.environ.get("WORKSPACE_ROOT")
     os.environ["WORKSPACE_ROOT"] = temp_ws
     try:
+        from core.security import AuthenticatedUser
+        from repositories.session_repository import SessionRepository
+
         req = RevertFilesRequest(
             files=[
                 RevertFileItem(path="modified.py", original_content="old version content"),
                 RevertFileItem(path="new_created.py", original_content=""),
             ]
         )
-        res = await revert_files_endpoint(req)
+        res = await revert_files_endpoint(
+            req,
+            user=AuthenticatedUser(user_id="test-revert-user", email="revert@genesis.local"),
+            session_repo=SessionRepository(),
+        )
         assert res["success"] is True
         assert "modified.py" in res["reverted"]
         assert "new_created.py" in res["reverted"]

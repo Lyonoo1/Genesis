@@ -187,12 +187,13 @@ async def test_mesh_spawn_lock_conflict_response(temp_ws):
     assert res1["success"] is True
     aid1 = res1["agent_id"]
 
-    # 派发第二个 code_worker，作用域重叠
+    # 派发第二个 code_worker，显式关闭锁排队 (lock_wait_timeout=0) 时作用域重叠直接返回 CONFLICT
     res2 = await mesh.spawn_agent(
         task="修改登录逻辑",
         mode="code_worker",
         write_scope=["src/auth/oauth.py"],
         workspace_root=temp_ws,
+        lock_wait_timeout=0,
     )
     assert res2["success"] is False
     assert res2["status"] == "CONFLICT"
@@ -294,12 +295,18 @@ async def test_multiplexed_subagent_sse_envelope():
 # ==============================================================================
 def test_rest_api_subagent_steer_and_stop(client, temp_ws):
     """测试 REST 接口 /api/chat/{session_id}/subagents/{agent_id}/steer 与 stop"""
+    from core.sqlite_db import db_upsert_session
+
+    uid = dummy_auth_user().id
+    db_upsert_session({"id": "session_api_1", "user_id": uid, "title": "subagent steer test"})
+
     # 1. 注册一个受控子代理
     sub_ctrl = PreemptiveController(session_id="subagent_api_test")
     info = SubagentInfo(
         agent_id="subagent_api_test",
         parent_call_id="call_root_1",
         session_id="session_api_1",
+        user_id=uid,
         mode="explore",
         task="API测试子代理",
         status="RUNNING",

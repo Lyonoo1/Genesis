@@ -8,6 +8,7 @@ import {
   Sparkles,
   Zap,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useSessionStore } from "@/stores/useSessionStore";
 import { useModelConfigStore } from "@/stores/useModelConfigStore";
 import { useRouter } from "next/navigation";
@@ -29,12 +30,20 @@ export function ModelSelectorPopover({
 }: ModelSelectorPopoverProps) {
   const router = useRouter();
   const { reasoningEffort, setReasoningEffort, setSelectedModel } =
-    useSessionStore();
-  const {
-    models,
-    activeModelId,
-    setActiveModelId,
-  } = useModelConfigStore();
+    useSessionStore(
+      useShallow((s) => ({
+        reasoningEffort: s.reasoningEffort,
+        setReasoningEffort: s.setReasoningEffort,
+        setSelectedModel: s.setSelectedModel,
+      }))
+    );
+  const { models, activeModelId, setActiveModelId } = useModelConfigStore(
+    useShallow((s) => ({
+      models: s.models,
+      activeModelId: s.activeModelId,
+      setActiveModelId: s.setActiveModelId,
+    }))
+  );
 
   const [subView, setSubView] = useState<"root" | "reasoning">("root");
   const popoverRef = useRef<HTMLDivElement>(null);

@@ -87,8 +87,33 @@ _FORBIDDEN_TREE_ROOTS = _resolve_candidates(
 )
 
 
+_SENSITIVE_HOME_SUBDIRS = (
+    ".ssh",
+    ".aws",
+    ".kube",
+    ".gnupg",
+    ".genesis",
+)
+
+
+def _get_forbidden_home_trees() -> set[Path]:
+    trees: set[Path] = set()
+    try:
+        home_dir = Path.home().resolve()
+        for sub in _SENSITIVE_HOME_SUBDIRS:
+            p = home_dir / sub
+            trees.add(p)
+            try:
+                trees.add(p.resolve())
+            except OSError:
+                pass
+    except Exception:
+        pass
+    return trees
+
+
 def is_forbidden_workspace_path(path_str: Optional[str]) -> bool:
-    """校验路径是否落入后端源码目录、容器 /app 或系统敏感目录"""
+    """校验路径是否落入后端源码目录、容器 /app 或系统/凭据敏感目录"""
     if not path_str or not str(path_str).strip():
         return True
 
@@ -102,9 +127,14 @@ def is_forbidden_workspace_path(path_str: Optional[str]) -> bool:
     if target == api_root or target.is_relative_to(api_root):
         return True
 
-    # 2. 绝不允许命中 /app 或系统目录树（如 /etc, /usr, /System 等）
+    # 2. 绝不允许命中 /app 或系统目录树（如 /etc, /usr, /proc, /sys, /System 等）
     for forbidden_tree in _FORBIDDEN_TREE_ROOTS:
         if target == forbidden_tree or target.is_relative_to(forbidden_tree):
+            return True
+
+    # 2b. 绝不允许命中用户敏感凭据目录树（~/.ssh, ~/.aws, ~/.kube, ~/.gnupg, ~/.genesis）
+    for sensitive_tree in _get_forbidden_home_trees():
+        if target == sensitive_tree or target.is_relative_to(sensitive_tree):
             return True
 
     # 3. 绝不允许直接暴露系统根目录或用户家目录根本身

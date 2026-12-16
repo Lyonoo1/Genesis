@@ -1,10 +1,12 @@
 "use client";
 
-import React, { useEffect } from "react";
+import React, { useCallback, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { X } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useSessionStore } from "@/stores/useSessionStore";
 import { useChatStore } from "@/stores/useChatStore";
+import { Button, IconButton } from "@/components/ui";
 
 export function StopAndArchiveModal() {
   const router = useRouter();
@@ -15,14 +17,21 @@ export function StopAndArchiveModal() {
     sessions,
     activeSessionId,
     showArchiveToast,
-  } = useSessionStore();
-
-  const { isStreaming, streamingSessionId, stopGeneration } = useChatStore();
+  } = useSessionStore(
+    useShallow((s) => ({
+      stopAndArchiveModalSessionId: s.stopAndArchiveModalSessionId,
+      closeStopAndArchiveModal: s.closeStopAndArchiveModal,
+      archiveSession: s.archiveSession,
+      sessions: s.sessions,
+      activeSessionId: s.activeSessionId,
+      showArchiveToast: s.showArchiveToast,
+    }))
+  );
 
   const isOpen = !!stopAndArchiveModalSessionId;
   const targetSession = sessions.find((s) => s.id === stopAndArchiveModalSessionId);
 
-  const handleConfirm = async () => {
+  const handleConfirm = useCallback(async () => {
     if (!stopAndArchiveModalSessionId) return;
     const targetId = stopAndArchiveModalSessionId;
     const targetTitle = targetSession?.title || "会话";
@@ -60,9 +69,18 @@ export function StopAndArchiveModal() {
       }
     }
 
-    // 4. 展示右下角/底部撤销 Toast
+    // 4. 展示顶部撤销 Toast
     showArchiveToast("session", targetId, targetTitle);
-  };
+  }, [
+    stopAndArchiveModalSessionId,
+    targetSession?.title,
+    activeSessionId,
+    sessions,
+    archiveSession,
+    closeStopAndArchiveModal,
+    router,
+    showArchiveToast,
+  ]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -81,48 +99,41 @@ export function StopAndArchiveModal() {
 
   return (
     <div
-      className="fixed inset-0 z-[1000] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-150"
+      className="fixed inset-0 z-[1000] flex items-center justify-center p-4 bg-canvas/75 backdrop-blur-sm animate-in fade-in duration-150"
       onClick={closeStopAndArchiveModal}
     >
       <div
-        className="w-[420px] max-w-[95vw] bg-[#222225] border border-[#333338] rounded-2xl p-6 shadow-2xl space-y-4 animate-in zoom-in-95 duration-150 select-none relative"
+        className="w-[420px] max-w-[95vw] bg-elevated border border-strong rounded-modal p-5 space-y-4 animate-in zoom-in-95 duration-150 select-none relative"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 右上角关闭 X 图标 */}
-        <button
-          type="button"
+        <IconButton
+          size="xs"
           onClick={closeStopAndArchiveModal}
-          className="absolute top-5 right-5 p-1 rounded-md text-[#8E8E93] hover:text-white transition-colors cursor-pointer"
+          aria-label="关闭"
+          className="absolute top-4 right-4"
         >
           <X className="w-4 h-4" />
-        </button>
+        </IconButton>
 
         {/* 标题 */}
-        <h3 className="text-[17px] font-semibold text-white tracking-tight">
+        <h3 className="text-title font-semibold text-fg-primary tracking-tight">
           停止并归档此聊天？
         </h3>
 
         {/* 描述内容 */}
-        <p className="text-[13px] text-[#A1A1A6] leading-relaxed pr-2">
+        <p className="text-sm text-fg-secondary leading-relaxed pr-6">
           归档会停止所有正在进行的工作。你可以稍后在设置中恢复该聊天。
         </p>
 
         {/* 底部按钮操作组 */}
-        <div className="flex items-center justify-end gap-3 pt-2">
-          <button
-            type="button"
-            onClick={closeStopAndArchiveModal}
-            className="px-4 py-2 rounded-xl text-xs font-medium text-[#ECECED] bg-[#323236] hover:bg-[#3E3E43] transition-colors cursor-pointer"
-          >
+        <div className="flex items-center justify-end gap-2 pt-2">
+          <Button variant="secondary" size="sm" onClick={closeStopAndArchiveModal}>
             取消
-          </button>
-          <button
-            type="button"
-            onClick={handleConfirm}
-            className="px-4 py-2 rounded-xl text-xs font-medium bg-[#3D2527] border border-[#582A2E] text-[#FF5555] hover:bg-[#4E2B2E] transition-all cursor-pointer active:scale-95"
-          >
+          </Button>
+          <Button variant="danger" size="sm" onClick={handleConfirm}>
             停止并归档
-          </button>
+          </Button>
         </div>
       </div>
     </div>

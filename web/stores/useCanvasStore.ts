@@ -719,47 +719,69 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
       console.warn("直接写入本地磁盘遇到异常，尝试唤醒目录选择器:", err);
     }
 
-    // 2. 如果尚未关联或无权限，且浏览器支持 showDirectoryPicker，则唤起目录选择
-    if (typeof window !== "undefined" && "showDirectoryPicker" in window) {
-      try {
-        const pickerHandle: FileSystemDirectoryHandle = await (
-          window as Window & {
-            showDirectoryPicker: (options?: {
-              mode?: "read" | "readwrite";
-            }) => Promise<FileSystemDirectoryHandle>;
-          }
-        ).showDirectoryPicker({ mode: "readwrite" });
+    // 2. 如果尚未关联或无权限，统一走双端抽象 pickFolder()（Electron 原生目录框 / Web showDirectoryPicker）
+    try {
+      const { pickFolder } = await import("@/lib/workspace/pickFolder");
+      const picked = await pickFolder();
+      if (!picked) {
+        return { success: false, message: "用户取消了保存操作" };
+      }
 
-        if (pickerHandle) {
-          // 持久化保存至 IndexedDB，后续写回直接复用
-          await saveDirectoryHandle(targetKey, pickerHandle);
-          if (targetKey !== "genesis-default-workspace") {
-            await saveDirectoryHandle("genesis-default-workspace", pickerHandle);
-          }
+      if (picked.handle) {
+        await saveDirectoryHandle(targetKey, picked.handle);
+        if (targetKey !== "genesis-default-workspace") {
+          await saveDirectoryHandle("genesis-default-workspace", picked.handle);
+        }
 
-          await writeLocalFile(
-            pickerHandle,
-            artifact.filePath || artifact.title,
-            artifact.currentContent
-          );
-          get().markSaved();
-          get().createSnapshot(`已写回磁盘 (${artifact.filePath || artifact.title})`);
-          return {
-            success: true,
-            message: `成功保存至文件夹 [${pickerHandle.name}]: ${
-              artifact.filePath || artifact.title
-            }`,
-          };
+        await writeLocalFile(
+          picked.handle,
+          artifact.filePath || artifact.title,
+          artifact.currentContent
+        );
+        get().markSaved();
+        get().createSnapshot(`已写回磁盘 (${artifact.filePath || artifact.title})`);
+        return {
+          success: true,
+          message: `成功保存至文件夹 [${picked.name}]: ${
+            artifact.filePath || artifact.title
+          }`,
+        };
+      }
+
+      if (picked.path) {
+        const [{ writeWorkspaceFileApi }, { useSessionStore }] = await Promise.all([
+          import("@/lib/api/workspace"),
+          import("@/stores/useSessionStore"),
+        ]);
+        if (projectId) {
+          await useSessionStore.getState().updateProject(projectId, {
+            folder_name: picked.name,
+            folder_path: picked.path,
+          });
         }
-      } catch (err: unknown) {
-        if (
-          err &&
-          typeof err === "object" &&
-          "name" in err &&
-          err.name === "AbortError"
-        ) {
-          return { success: false, message: "用户取消了保存操作" };
-        }
+        await writeWorkspaceFileApi(
+          artifact.filePath || artifact.title,
+          artifact.currentContent,
+          useSessionStore.getState().activeSessionId,
+          projectId
+        );
+        get().markSaved();
+        get().createSnapshot(`已写回磁盘 (${artifact.filePath || artifact.title})`);
+        return {
+          success: true,
+          message: `成功保存至文件夹 [${picked.name}]: ${
+            artifact.filePath || artifact.title
+          }`,
+        };
+      }
+    } catch (err: unknown) {
+      if (
+        err &&
+        typeof err === "object" &&
+        "name" in err &&
+        err.name === "AbortError"
+      ) {
+        return { success: false, message: "用户取消了保存操作" };
       }
     }
 

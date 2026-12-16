@@ -561,9 +561,9 @@ async def test_openai_messages_sanitized_of_is_error(monkeypatch):
 
 
 def test_chat_service_max_steps_default():
-    """测试 chat_service.handle_stream 默认 max_steps=20"""
+    """测试 chat_service.handle_stream 默认 max_steps=80"""
     sig = inspect.signature(ChatService.handle_stream)
-    assert sig.parameters["max_steps"].default == 20
+    assert sig.parameters["max_steps"].default == 80
 
 
 @pytest.mark.anyio

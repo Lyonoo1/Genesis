@@ -20,7 +20,7 @@ export function ConversationTimelineRail({
   messages,
   containerRef,
 }: ConversationTimelineRailProps) {
-  const { isRightSidebarOpen } = useUIStore();
+  const isRightSidebarOpen = useUIStore((s) => s.isRightSidebarOpen);
 
   const [hoveredTurnId, setHoveredTurnId] = useState<string | null>(null);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
@@ -131,7 +131,7 @@ export function ConversationTimelineRail({
 
   return (
     <div
-      className="absolute left-2 sm:left-3.5 top-16 z-20 flex flex-col items-start gap-[10px] select-none pointer-events-auto py-2"
+      className="absolute left-2 sm:left-3.5 top-16 z-20 flex flex-col items-start gap-2.5 select-none pointer-events-auto py-2"
       aria-label="对话时间轴导航"
     >
       {turns.map((turn) => {
@@ -146,15 +146,16 @@ export function ConversationTimelineRail({
             onMouseLeave={handleMouseLeave}
             onClick={() => handleTurnClick(turn.id)}
           >
-            {/* 小横线：激活或悬浮时变宽变白 */}
+            {/* 小横线：激活或悬浮时高亮 */}
             <button
               type="button"
+              aria-label={`跳转至第 ${turn.turnNumber} 轮对话`}
               className={`h-[2.5px] rounded-full transition-all duration-200 cursor-pointer block ${
                 isActive
-                  ? "w-8 sm:w-10 bg-white shadow-[0_0_8px_rgba(255,255,255,0.4)]"
+                  ? "w-8 sm:w-10 bg-accent"
                   : isHovered
-                  ? "w-7 bg-white"
-                  : "w-2.5 sm:w-3 bg-[#454548] hover:bg-[#8E8E93]"
+                  ? "w-7 bg-fg-primary"
+                  : "w-2.5 sm:w-3 bg-fg-muted/50 hover:bg-fg-secondary"
               }`}
               title={`跳转至第 ${turn.turnNumber} 轮对话`}
             />
@@ -162,24 +163,24 @@ export function ConversationTimelineRail({
             {/* 悬浮预览卡片 */}
             {isHovered && (
               <div
-                className="absolute left-9 sm:left-11 top-1/2 -translate-y-1/2 z-50 w-[290px] sm:w-[320px] p-4 bg-[#2C2C2E] border border-[#3E3E42]/80 rounded-2xl shadow-[0_12px_36px_rgba(0,0,0,0.65)] text-left select-text pointer-events-auto animate-in fade-in zoom-in-95 duration-150 backdrop-blur-md"
+                className="absolute left-9 sm:left-11 top-1/2 -translate-y-1/2 z-50 w-[290px] sm:w-[320px] p-3.5 bg-elevated border border-strong rounded-card text-left select-text pointer-events-auto animate-in fade-in zoom-in-95 duration-150"
                 onMouseEnter={() => handleMouseEnter(turn.id)}
                 onMouseLeave={handleMouseLeave}
               >
-                <div className="text-[13.5px] font-medium text-white line-clamp-2 leading-snug mb-2 break-words">
+                <div className="text-sm font-medium text-fg-primary line-clamp-2 leading-snug mb-2 break-words">
                   {turn.userMessage.content || "（空提问）"}
                 </div>
 
                 {turn.assistantMessage?.content ? (
-                  <div className="text-[12px] text-[#A1A1A6] line-clamp-4 leading-relaxed font-sans whitespace-pre-wrap break-words">
+                  <div className="text-xs text-fg-secondary line-clamp-4 leading-relaxed font-sans whitespace-pre-wrap break-words">
                     {turn.assistantMessage.content}
                   </div>
                 ) : turn.assistantMessage?.status === "streaming" ? (
-                  <div className="text-[11.5px] text-[#71717A] italic">
+                  <div className="text-2xs text-fg-muted italic">
                     思考与回答正在输出...
                   </div>
                 ) : (
-                  <div className="text-[11.5px] text-[#71717A] italic">
+                  <div className="text-2xs text-fg-muted italic">
                     暂未生成回复
                   </div>
                 )}

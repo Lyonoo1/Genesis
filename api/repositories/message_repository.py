@@ -1,18 +1,23 @@
+import asyncio
+import logging
 from datetime import datetime, timezone
 from typing import Any, Optional
-from uuid import UUID
 import uuid as uuid_mod
 from supabase import Client
 
 from core.database import get_supabase_client
-from core.exceptions import AppException, ErrorCode
 from core.config import settings
 from core.sqlite_db import (
     db_list_messages,
     db_create_message,
+    db_bulk_create_messages,
+    db_update_message_metrics,
     db_prune_messages,
+    run_db,
 )
 from models.schemas.message import MessageCreate
+
+logger = logging.getLogger("genesis.repo.message")
 
 
 class MessageRepository:
@@ -22,9 +27,13 @@ class MessageRepository:
         self._client = client
 
     @property
-    def client(self) -> Client:
-        if self._client is None:
-            self._client = get_supabase_client()
+    def client(self) -> Optional[Client]:
+        if self._client is None and settings.has_active_supabase:
+            try:
+                self._client = get_supabase_client()
+            except Exception:
+                logger.warning("初始化 Supabase 客户端失败，已降级本地 SQLite", exc_info=True)
+                self._client = None
         return self._client
 
     async def list_by_session(
@@ -36,35 +45,39 @@ class MessageRepository:
     ) -> tuple[list[dict[str, Any]], Optional[str], bool]:
         """拉取指定会话的历史消息（基于时间游标反向翻页，返回按时间正序排列）"""
         sid = str(session_id)
-        items, next_cursor, has_more = db_list_messages(
-            session_id=sid, user_id=str(user_id), limit=limit, cursor_time=cursor
+        items, next_cursor, has_more = await run_db(
+            db_list_messages,
+            session_id=sid,
+            user_id=str(user_id),
+            limit=limit,
+            cursor_time=cursor,
         )
         if items:
             return items, next_cursor, has_more
 
-        # 若本地为空且有真实 Supabase 配置，尝试同步
-        if settings.has_active_supabase:
+        if settings.has_active_supabase and self.client:
             try:
-                query = (
-                    self.client.table("messages")
-                    .select("*")
-                    .eq("session_id", sid)
-                    .eq("user_id", str(user_id))
-                )
-                if cursor:
-                    query = query.lt("created_at", cursor)
+                def _fetch_cloud():
+                    query = (
+                        self.client.table("messages")
+                        .select("*")
+                        .eq("session_id", sid)
+                        .eq("user_id", str(user_id))
+                    )
+                    if cursor:
+                        query = query.lt("created_at", cursor)
+                    return query.order("created_at", desc=True).limit(limit + 1).execute()
 
-                res = query.order("created_at", desc=True).limit(limit + 1).execute()
+                res = await asyncio.to_thread(_fetch_cloud)
                 data = res.data or []
                 has_more = len(data) > limit
                 items = data[:limit]
                 next_cursor = items[-1]["created_at"] if has_more and items else None
                 items.reverse()
-                for m in items:
-                    db_create_message(m)
+                await run_db(db_bulk_create_messages, items)
                 return items, next_cursor, has_more
             except Exception:
-                pass
+                logger.warning("同步云端会话 [%s] 消息失败", sid, exc_info=True)
 
         return items, next_cursor, has_more
 
@@ -104,22 +117,21 @@ class MessageRepository:
                 for item in actual_in.raw_tool_calls
             ]
 
-        # 物理落盘 SQLite
-        saved = db_create_message(payload)
+        saved = await run_db(db_create_message, payload)
 
-        # 尝试云端同步
-        if settings.has_active_supabase:
+        if settings.has_active_supabase and self.client:
             try:
-                self.client.table("messages").insert(payload).execute()
+                await asyncio.to_thread(
+                    lambda: self.client.table("messages").insert(payload).execute()
+                )
             except Exception:
-                pass
+                logger.warning("同步写入云端消息 [%s] 失败", payload["id"], exc_info=True)
 
         return saved
 
     async def update_metrics(self, message_id: Any, metrics: dict[str, Any]) -> bool:
         """更新消息的指标数据"""
-        from core.sqlite_db import db_update_message_metrics
-        return db_update_message_metrics(str(message_id), metrics)
+        return await run_db(db_update_message_metrics, str(message_id), metrics)
 
     async def prune_branch(
         self, session_id: Any, user_id: str, parent_id: Any
@@ -127,22 +139,35 @@ class MessageRepository:
         """分支修剪 (Branch Pruning): 物理删除晚于 parent_id 时间戳的所有后续分支消息"""
         sid = str(session_id)
         pid = str(parent_id)
-        pruned_count = db_prune_messages(session_id=sid, user_id=str(user_id), parent_id=pid)
+        pruned_count = await run_db(
+            db_prune_messages, session_id=sid, user_id=str(user_id), parent_id=pid
+        )
 
-        if settings.has_active_supabase:
+        if settings.has_active_supabase and self.client:
             try:
-                parent_res = (
-                    self.client.table("messages")
-                    .select("created_at")
-                    .eq("id", pid)
-                    .eq("session_id", sid)
-                    .eq("user_id", str(user_id))
-                    .execute()
-                )
-                if parent_res.data:
-                    parent_created_at = parent_res.data[0]["created_at"]
-                    self.client.table("messages").delete().eq("session_id", sid).eq("user_id", str(user_id)).gt("created_at", parent_created_at).execute()
+                def _prune_cloud():
+                    parent_res = (
+                        self.client.table("messages")
+                        .select("created_at")
+                        .eq("id", pid)
+                        .eq("session_id", sid)
+                        .eq("user_id", str(user_id))
+                        .execute()
+                    )
+                    if parent_res.data:
+                        parent_created_at = parent_res.data[0]["created_at"]
+                        (
+                            self.client.table("messages")
+                            .delete()
+                            .eq("session_id", sid)
+                            .eq("user_id", str(user_id))
+                            .gt("created_at", parent_created_at)
+                            .execute()
+                        )
+
+                await asyncio.to_thread(_prune_cloud)
             except Exception:
-                pass
+                logger.warning("同步修剪云端会话 [%s] 分支失败", sid, exc_info=True)
 
         return pruned_count
+

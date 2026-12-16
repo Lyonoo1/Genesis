@@ -12,10 +12,19 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { NewTabPage } from "./NewTabPage";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { useChatStore } from "@/stores/useChatStore";
 import { useSessionStore } from "@/stores/useSessionStore";
+import { withBasePath } from "@/lib/env";
+import {
+  GENESIS_NEWTAB_URL,
+  buildStructuredDiagnosticPrompt,
+  getPreviewIframeSandbox,
+  isAllowedPreviewMessageOrigin,
+  sanitizeBrowserUrl,
+} from "@/lib/security";
 
 interface BrowserTabViewProps {
   initialUrl?: string;
@@ -29,12 +38,19 @@ interface CapturedError {
   timestamp: number;
 }
 
-export function BrowserTabView({ initialUrl = "genesis://newtab" }: BrowserTabViewProps) {
-  const { reloadTrigger, setPreviewUrl } = useWorkbenchStore();
-  const [currentUrl, setCurrentUrl] = useState(initialUrl || "genesis://newtab");
-  const [inputUrl, setInputUrl] = useState(
-    currentUrl === "genesis://newtab" ? "" : currentUrl
+export function BrowserTabView({ initialUrl = GENESIS_NEWTAB_URL }: BrowserTabViewProps) {
+  const safeInitial = sanitizeBrowserUrl(initialUrl) || GENESIS_NEWTAB_URL;
+  const { reloadTrigger, setPreviewUrl } = useWorkbenchStore(
+    useShallow((s) => ({
+      reloadTrigger: s.reloadTrigger,
+      setPreviewUrl: s.setPreviewUrl,
+    }))
   );
+  const [currentUrl, setCurrentUrl] = useState(safeInitial);
+  const [inputUrl, setInputUrl] = useState(
+    safeInitial === GENESIS_NEWTAB_URL ? "" : safeInitial
+  );
+  const [urlError, setUrlError] = useState<string | null>(null);
   const [errors, setErrors] = useState<CapturedError[]>([]);
   const [isSubmittingFix, setIsSubmittingFix] = useState(false);
 
@@ -47,11 +63,17 @@ export function BrowserTabView({ initialUrl = "genesis://newtab" }: BrowserTabVi
     currentUrlRef.current = currentUrl;
   }, [currentUrl]);
 
-  // 同步外部 initialUrl 变更 (仅当 tab 自身的 URL 改变时更新，不被全局 previewUrl 篡改)
+  // 同步外部 initialUrl 变更（强制经过协议白名单校验，拒绝 javascript:/data:/file: 等协议）
   useEffect(() => {
-    if (initialUrl && initialUrl !== currentUrl) {
-      setCurrentUrl(initialUrl);
-      setInputUrl(initialUrl === "genesis://newtab" ? "" : initialUrl);
+    const validated = sanitizeBrowserUrl(initialUrl);
+    if (validated && validated !== currentUrl) {
+      setUrlError(null);
+      setCurrentUrl(validated);
+      setInputUrl(validated === GENESIS_NEWTAB_URL ? "" : validated);
+    } else if (initialUrl && !validated) {
+      setUrlError("安全策略拦截：仅允许访问 http:// 或 https:// 协议网址");
+      setCurrentUrl(GENESIS_NEWTAB_URL);
+      setInputUrl("");
     }
   }, [initialUrl]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -61,7 +83,7 @@ export function BrowserTabView({ initialUrl = "genesis://newtab" }: BrowserTabVi
     lastTriggerRef.current = reloadTrigger;
 
     const targetUrl = currentUrlRef.current;
-    if (!targetUrl || targetUrl === "genesis://newtab") return;
+    if (!targetUrl || targetUrl === GENESIS_NEWTAB_URL) return;
 
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
@@ -84,12 +106,31 @@ export function BrowserTabView({ initialUrl = "genesis://newtab" }: BrowserTabVi
     };
   }, [reloadTrigger]);
 
-  // 4. 监听来自预览 iframe 的运行时错误消息 (genesis-preview-bridge)
+  // 4. 监听来自预览 iframe 的运行时错误消息 (严格校验 event.source 与 event.origin)
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
+      const iframeWindow = iframeRef.current?.contentWindow;
+      if (!iframeWindow || event.source !== iframeWindow) {
+        return;
+      }
+      const hostOrigin =
+        typeof window !== "undefined" ? window.location.origin : "";
+      if (
+        !isAllowedPreviewMessageOrigin(
+          event.origin,
+          currentUrlRef.current,
+          hostOrigin
+        )
+      ) {
+        return;
+      }
+
       if (event.data?.source === "genesis-preview-bridge") {
         const { type, message, stack } = event.data;
-        const msgStr = typeof message === "string" ? message : JSON.stringify(message || "未知运行时错误");
+        const msgStr =
+          typeof message === "string"
+            ? message
+            : JSON.stringify(message || "未知运行时错误");
         const stackStr = typeof stack === "string" ? stack : "";
 
         setErrors((prev) => {
@@ -119,59 +160,26 @@ export function BrowserTabView({ initialUrl = "genesis://newtab" }: BrowserTabVi
     };
   }, []);
 
-  // 5. 若同源或可访问 iframe DOM，尝试在加载后注入监听探针
-  const handleIframeLoad = () => {
-    try {
-      const cw = iframeRef.current?.contentWindow;
-      if (cw) {
-        const bridgeScriptId = "__genesis_preview_bridge__";
-        if (!cw.document.getElementById(bridgeScriptId)) {
-          const script = cw.document.createElement("script");
-          script.id = bridgeScriptId;
-          script.textContent = `
-            window.addEventListener('error', function(e) {
-              window.parent.postMessage({
-                source: 'genesis-preview-bridge',
-                type: 'error',
-                message: e.message || 'Unknown runtime error',
-                stack: e.error ? e.error.stack : (e.filename ? e.filename + ':' + e.lineno : ''),
-              }, '*');
-            });
-            window.addEventListener('unhandledrejection', function(e) {
-              window.parent.postMessage({
-                source: 'genesis-preview-bridge',
-                type: 'unhandledrejection',
-                message: (e.reason && e.reason.message) || String(e.reason),
-                stack: e.reason ? e.reason.stack : '',
-              }, '*');
-            });
-          `;
-          cw.document.head?.appendChild(script);
-        }
-      }
-    } catch {
-      // 跨域 iframe 安全限制忽略，外部页面通过嵌入脚本正常 postMessage 即可
-    }
-  };
-
   const handleNavigate = (url: string) => {
-    let finalUrl = url.trim();
-    if (finalUrl === "genesis://newtab") {
-      setCurrentUrl("genesis://newtab");
-      setInputUrl("");
-      setPreviewUrl("genesis://newtab", false);
+    const safeUrl = sanitizeBrowserUrl(url);
+    if (!safeUrl) {
+      setUrlError("安全策略拦截：仅允许访问 http:// 或 https:// 协议网址");
       return;
     }
-    if (!finalUrl.startsWith("http://") && !finalUrl.startsWith("https://")) {
-      finalUrl = `https://${finalUrl}`;
+    setUrlError(null);
+    if (safeUrl === GENESIS_NEWTAB_URL) {
+      setCurrentUrl(GENESIS_NEWTAB_URL);
+      setInputUrl("");
+      setPreviewUrl(GENESIS_NEWTAB_URL, false);
+      return;
     }
-    setCurrentUrl(finalUrl);
-    setInputUrl(finalUrl);
-    setPreviewUrl(finalUrl, false);
+    setCurrentUrl(safeUrl);
+    setInputUrl(safeUrl);
+    setPreviewUrl(safeUrl, false);
   };
 
   const handleRefresh = () => {
-    if (currentUrl === "genesis://newtab") return;
+    if (currentUrl === GENESIS_NEWTAB_URL) return;
     if (iframeRef.current) {
       try {
         iframeRef.current.contentWindow?.location.reload();
@@ -187,42 +195,26 @@ export function BrowserTabView({ initialUrl = "genesis://newtab" }: BrowserTabVi
     }
   };
 
-  // 6. 发送诊断信息给 Agent 自愈
+  // 6. 发送结构化边界隔离后的诊断信息给 Agent 自愈（防止间接提示词注入）
   const handleSendToAgentForFix = async () => {
     if (errors.length === 0 || isSubmittingFix) return;
     setIsSubmittingFix(true);
 
     const errorsToReport = [...errors];
-    // 遵循规范：清空当前错误列表
     setErrors([]);
 
     try {
-      const latestErr = errorsToReport[errorsToReport.length - 1];
-      const stackList = errorsToReport
-        .map((err, idx) => {
-          let text = `#### 异常 #${idx + 1} [${err.type}]\n- **信息**: \`${err.message}\``;
-          if (err.stack) {
-            text += `\n- **调用栈**:\n\`\`\`text\n${err.stack.trim()}\n\`\`\``;
-          }
-          return text;
-        })
-        .join("\n\n");
-
-      const diagnosticPrompt = `我在浏览器预览界面（${currentUrl}）中捕获到了运行时错误，请帮我分析定位并修复代码：
-
-**最新报错摘要**: ${latestErr.message}
-**报错累计数量**: ${errorsToReport.length} 个
-
-**错误堆栈详情**:
-${stackList}
-`;
+      const diagnosticPrompt = buildStructuredDiagnosticPrompt(
+        currentUrl,
+        errorsToReport
+      );
 
       let sessionId = useSessionStore.getState().activeSessionId;
       if (!sessionId) {
         const created = await useSessionStore.getState().createSession("运行时报错自愈");
         sessionId = created?.id || null;
         if (sessionId && typeof window !== "undefined") {
-          window.history.pushState({}, "", `/chat/${sessionId}`);
+          window.history.pushState({}, "", withBasePath(`/chat/${sessionId}`));
         }
       }
 
@@ -236,7 +228,10 @@ ${stackList}
     }
   };
 
-  const isNewTab = currentUrl === "genesis://newtab";
+  const isNewTab = currentUrl === GENESIS_NEWTAB_URL;
+  const hostOrigin =
+    typeof window !== "undefined" ? window.location.origin : "";
+  const sandboxPolicy = getPreviewIframeSandbox(currentUrl, hostOrigin);
 
   return (
     <div className="flex flex-col w-full h-full bg-[#141416] text-[#ECECED]">
@@ -245,7 +240,7 @@ ${stackList}
         <div className="flex items-center gap-1 text-[#8E8E93]">
           <button
             type="button"
-            onClick={() => handleNavigate("genesis://newtab")}
+            onClick={() => handleNavigate(GENESIS_NEWTAB_URL)}
             className="p-1.5 rounded hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
             title="后退 / 返回主页"
           >
@@ -275,7 +270,10 @@ ${stackList}
             <input
               type="text"
               value={inputUrl}
-              onChange={(e) => setInputUrl(e.target.value)}
+              onChange={(e) => {
+                setInputUrl(e.target.value);
+                if (urlError) setUrlError(null);
+              }}
               onKeyDown={handleKeyDown}
               placeholder="搜索或输入网址"
               className="bg-transparent text-white outline-none w-full text-xs font-mono placeholder:text-[#66666D]"
@@ -298,6 +296,19 @@ ${stackList}
           )}
         </div>
       </div>
+
+      {urlError && (
+        <div className="bg-amber-950/80 border-b border-amber-500/40 text-amber-200 px-3 py-1.5 flex items-center justify-between gap-2 text-xs shrink-0">
+          <span className="truncate">{urlError}</span>
+          <button
+            type="button"
+            onClick={() => setUrlError(null)}
+            className="p-0.5 text-amber-300 hover:text-white cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* 运行时错误自愈捕获横幅 (Runtime Error Self-Healing Banner) */}
       {errors.length > 0 && (
@@ -366,9 +377,9 @@ ${stackList}
             <iframe
               ref={iframeRef}
               src={currentUrl}
-              onLoad={handleIframeLoad}
               className="w-full flex-1 border-none bg-white"
-              sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+              sandbox={sandboxPolicy}
+              referrerPolicy="no-referrer"
             />
           </div>
         )}
