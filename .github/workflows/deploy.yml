@@ -8,6 +8,9 @@ on:
       - '**/*.md'
       - 'docs/**'
       - '.gitignore'
+      - 'desktop/**'
+      - 'examples/**'
+      - '.github/workflows/desktop-release.yml'
   workflow_dispatch:
     inputs:
       action:

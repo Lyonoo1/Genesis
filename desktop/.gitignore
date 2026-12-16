@@ -1,0 +1,9 @@
+node_modules/
+dist/
+dist-py/
+build/
+release/
+bin/genesis-engine
+bin/genesis-engine.exe
+*.log
+.DS_Store

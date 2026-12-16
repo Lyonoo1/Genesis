@@ -1,13 +1,13 @@
 # ⚠️ 双端兼容核心开发守则 (Web & Desktop Dual-Platform Rules)
 
-> **最高约束**：本项目同时维护 **Web 浏览器端 (`Genesis/web` + `api`)** 与 **本地桌面端 (`genesis-desktop`)** 两种交付形态。
+> **最高约束**：本项目同时维护 **Web 浏览器端 (`Genesis/web` + `api`)** 与 **本地桌面端 (`Genesis/desktop`)** 两种交付形态。
 > **任何代码修改、功能新增或重构，默认必须同时兼容两端，严禁破坏任一端的运行与构建！**
 
 ---
 
 ## 一、 架构认知与分工边界
 
-| 维度 | Web 浏览器端 | 本地桌面端 (genesis-desktop) |
+| 维度 | Web 浏览器端 | 本地桌面端 (`Genesis/desktop`) |
 | :--- | :--- | :--- |
 | **运行宿主** | Chrome / Safari / Edge 浏览器 | Electron 33 原生窗口 (Chromium) |
 | **前端交付形式**| Next.js 14 完整构建 (带 basePath 支持) | Next.js 静态导出 (`output: 'export'`, `web/out`) |
@@ -41,7 +41,7 @@
 ### 3. 依赖与打包禁区
 * **Python 新增依赖必须评估 PyInstaller 兼容性**：
   * 在 `Genesis/api` 新增第三方库后，必须评估该库是否包含 C 扩展、动态模块加载或外部资源文件。
-  * 若新增了类似 `playwright`, `cffi`, `grpc`, `onnxruntime` 等动态加载模块，**必须同步在 `genesis-desktop/pyinstaller.spec` 的 `hiddenimports` 或 `datas` 中显式登记**，避免桌面端打包后运行静默报 `ModuleNotFoundError`。
+  * 若新增了类似 `playwright`, `cffi`, `grpc`, `onnxruntime` 等动态加载模块，**必须同步在 `Genesis/desktop/pyinstaller.spec` 的 `hiddenimports` 或 `datas` 中显式登记**，避免桌面端打包后运行静默报 `ModuleNotFoundError`。
 * **进程清理与子进程管理**：
   * 在后端创建的任何后台进程、终端 PTY、长连接任务，必须提供优雅退出清理机制，确保 Electron 退出触发 `tree-kill` 时能连根销毁，不残留孤儿进程占用端口。
 

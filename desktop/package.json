@@ -1,0 +1,29 @@
+{
+  "name": "genesis-desktop",
+  "version": "1.0.0",
+  "description": "Genesis AI 智能体研发工作台桌面端",
+  "author": "Genesis Team",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "pnpm run build:main",
+    "build:main": "tsc -p tsconfig.json",
+    "build:web": "cd ../web && pnpm install && npx cross-env DESKTOP_BUILD=true pnpm build",
+    "build:engine": "bash scripts/build-engine.sh",
+    "build:all": "bash scripts/build-all.sh",
+    "pack": "pnpm run build:main && electron-builder --dir",
+    "dist": "pnpm run build:main && electron-builder",
+    "dist:mac": "pnpm run build:main && electron-builder --mac",
+    "dist:win": "pnpm run build:main && electron-builder --win",
+    "start": "pnpm run build:main && electron ."
+  },
+  "dependencies": {
+    "tree-kill": "^1.2.2"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "cross-env": "^10.1.0",
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.6.3"
+  }
+}

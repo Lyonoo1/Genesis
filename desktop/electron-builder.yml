@@ -1,0 +1,39 @@
+appId: cn.petpalapp.genesis
+productName: Genesis
+directories:
+  output: release
+  buildResources: resources
+
+files:
+  - "dist/**/*"
+  - "package.json"
+
+extraResources:
+  - from: "bin"
+    to: "bin"
+    filter:
+      - "**/*"
+
+mac:
+  category: public.app-category.developer-tools
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  artifactName: "Genesis-${version}-mac-${arch}.${ext}"
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  artifactName: "Genesis-Setup-${version}-win-${arch}.${ext}"

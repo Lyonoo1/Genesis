@@ -1,0 +1,151 @@
+name: Release Desktop App
+
+# 推送 desktop-v* tag 触发，例如：git tag desktop-v1.0.0 && git push origin desktop-v1.0.0
+# PyInstaller 无法交叉编译，因此每个平台必须在对应原生 runner 上构建后端二进制。
+on:
+  push:
+    tags:
+      - 'desktop-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（不含 v，例如 1.0.0）。手动触发时只上传 Actions Artifact，不创建 Release'
+        required: true
+        default: '0.0.0-dev'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            label: mac-arm64
+            builder_args: --mac --arm64
+            engine: genesis-engine
+          - os: macos-15-intel
+            label: mac-x64
+            builder_args: --mac --x64
+            engine: genesis-engine
+          - os: windows-latest
+            label: win-x64
+            builder_args: --win --x64
+            engine: genesis-engine.exe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            V="${{ inputs.version }}"
+          else
+            V="${GITHUB_REF_NAME#desktop-v}"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Desktop version: $V"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@v5
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+          cache-dependency-path: |
+            web/pnpm-lock.yaml
+            desktop/pnpm-lock.yaml
+
+      - name: Build frontend (Next.js static export)
+        shell: bash
+        working-directory: web
+        env:
+          DESKTOP_BUILD: 'true'
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          test -f out/index.html
+
+      - name: Build Python engine (PyInstaller)
+        shell: bash
+        run: |
+          cd api
+          uv sync --frozen
+          cd ../desktop
+          uv --project ../api run --with pyinstaller pyinstaller --clean -y pyinstaller.spec
+          mkdir -p bin
+          cp "dist/${{ matrix.engine }}" "bin/${{ matrix.engine }}"
+          if [ "${{ runner.os }}" != "Windows" ]; then chmod +x "bin/${{ matrix.engine }}"; fi
+          rm -rf dist
+
+      - name: Package with electron-builder
+        shell: bash
+        working-directory: desktop
+        env:
+          # 当前没有 Apple 开发者证书 / Windows 代码签名证书，跳过签名
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          pnpm install --frozen-lockfile
+          npm pkg set version="${{ steps.ver.outputs.version }}"
+          pnpm run build:main
+          pnpm exec electron-builder ${{ matrix.builder_args }} --publish never
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: genesis-desktop-${{ matrix.label }}
+          path: |
+            desktop/release/*.dmg
+            desktop/release/*.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/desktop-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: Genesis Desktop ${{ github.ref_name }}
+          prerelease: true
+          files: dist/*
+          body: |
+            ## 下载
+
+            | 平台 | 文件 |
+            | :-- | :-- |
+            | macOS Apple Silicon (M1/M2/M3/M4) | `Genesis-*-mac-arm64.dmg` |
+            | macOS Intel | `Genesis-*-mac-x64.dmg` |
+            | Windows 10/11 x64（beta） | `Genesis-Setup-*-win-x64.exe` |
+
+            ## 首次打开
+
+            安装包未做代码签名：
+
+            - **macOS**：拖进「应用程序」后，在终端执行 `xattr -cr /Applications/Genesis.app`，再双击打开
+            - **Windows**：SmartScreen 拦截时，点「更多信息 → 仍要运行」
