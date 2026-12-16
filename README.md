@@ -1,395 +1,464 @@
-# Genesis - 下一代全栈 AI 智能体研发工作台
+<div align="center">
 
-Genesis 是面向专业工程师的高性能、可扩展 AI 智能体研发工作台（AI Agent Workbench）。融合 ReAct 智能体编排循环、Claude Code 级安全代码重构引擎、全双工终端仿真、隔离子代理（Subagent）、实时网页渲染探针与本地反向隧道 Bridge，构建开箱即用的 AI 协同开发环境。
+# Genesis
 
----
+**跑在浏览器和桌面上的 AI 编程智能体工作台**
 
-> [!IMPORTANT]
-> ### 🚨 必读前置配置：非 HTTPS（HTTP / IP 部署）环境下关联本地文件
->
-> Genesis 依托原生 **File System Access API** 直接读写你电脑本地的项目代码。
-> 按照 W3C 与 Chromium（Chrome / Edge / Arc 等）浏览器底层安全规范，**读写本地文件系统的 API 强制要求在“安全上下文（Secure Context）”中运行**。
->
-> 如果当前是通过 **HTTP 公网 IP**（如 `http://124.221.147.57/genesis`）访问，未启用 HTTPS 证书，浏览器出于防护策略会默认把本地文件系统 API 设为禁用，导致点击「关联文件夹」时弹窗提示不支持。
->
-> **【必须执行，30 秒搞定】在 Chrome 中把你的访问地址加入安全白名单：**
-> 1. 在 Chrome 浏览器地址栏输入并回车：
->    ```text
->    chrome://flags/#unsafely-treat-insecure-origin-as-secure
->    ```
-> 2. 找到高亮置顶的 **Insecure origins treated as secure**：
->    * 在输入框填入你的访问源（例如：`http://124.221.147.57`，多个用英文逗号分隔）
->    * 将右侧下拉菜单从 `Disabled` 改选为 **`Enabled`**
-> 3. 点击浏览器右下角弹出的 **Relaunch**（重启浏览器）。
-> 4. 再次打开 Genesis 页面，点击「关联文件夹」，浏览器原生的本地文件目录选择器即可正常唤起并读写！
->
-> *(注：若后续为域名配置了正式 HTTPS 证书，如 `https://petpalapp.cn/genesis`，则天然满足安全上下文，无需任何浏览器配置)*
+对话驱动 Agent 读代码、改代码、跑命令、开预览：每一步都看得见，每一处改动都能回滚，每个高危操作都要你点头。
+
+**简体中文** · [English](./README.en.md)
+
+[![Desktop Release](https://img.shields.io/github/v/release/Lyonoo1/Genesis?include_prereleases&filter=desktop-v*&label=desktop)](https://github.com/Lyonoo1/Genesis/releases)
+![Platform](https://img.shields.io/badge/platform-Web%20%7C%20macOS%20%7C%20Windows-blue)
+![Stack](https://img.shields.io/badge/stack-Next.js%2014%20%2B%20FastAPI%20%2B%20Electron-black)
+![License](https://img.shields.io/badge/license-MIT-green)
+
+[在线体验](https://petpalapp.cn/genesis) · [下载桌面端](https://github.com/Lyonoo1/Genesis/releases) · [体验案例](#体验案例) · [架构文档](./docs/ARCHITECTURE.md)
+
+![Genesis 主界面](./docs/images/hero.png)
+
+</div>
 
 ---
 
 ## 目录
 
-- [核心能力与技术架构](#核心能力与技术架构)
-  - [1. 智能体 ReAct 编排与全双工流式引擎](#1-智能体-react-编排与全双工流式引擎)
-  - [2. 工业级工作区工具与影子 Git 快照](#2-工业级工作区工具与影子-git-快照)
-  - [3. 零死锁异步终端与进程管理](#3-零死锁异步终端与进程管理)
-  - [4. 隔离子代理系统 (Subagent Isolation)](#4-隔离子代理系统-subagent-isolation)
-  - [5. 三道闸门权限管线 (Permission Guard)](#5-三道闸门权限管线-permission-guard)
-  - [6. 本地反向长连接隧道 (Genesis Bridge)](#6-本地反向长连接隧道-genesis-bridge)
-  - [7. 实时网页预览与运行时探针 (Preview Bridge)](#7-实时网页预览与运行时探针-preview-bridge)
-  - [8. MCP 协议集成与 Skill 沙箱引擎](#8-mcp-协议集成与-skill-沙箱引擎)
-  - [9. 双模持久化 (SQLite / Supabase)](#9-双模持久化-sqlite--supabase)
-- [快速上手指南](#快速上手指南)
-  - [前置依赖](#前置依赖)
-  - [依赖安装](#依赖安装)
-  - [环境变量配置](#环境变量配置)
-  - [本地一键联调](#本地一键联调)
-  - [单元测试与质量验证](#单元测试与质量验证)
-  - [Genesis Local Bridge 接入本地项目](#genesis-local-bridge-接入本地项目)
-  - [Docker 容器化与生产部署](#docker-容器化与生产部署)
-- [SSE 事件流协议参考](#sse-事件流协议参考)
-- [项目目录结构与二次开发指引](#项目目录结构与二次开发指引)
+- [Genesis 是什么](#genesis-是什么)
+- [三种开始方式](#三种开始方式)
+- [首次使用：5 分钟上手](#首次使用5-分钟上手)
+- [功能总览](#功能总览)
+- [体验案例](#体验案例)
+- [常见问题](#常见问题)
+- [架构一览](#架构一览)
+- [参与开发](#参与开发)
 
 ---
 
-## 核心能力与技术架构
+## Genesis 是什么
 
-```
-┌────────────────────────────────────────────────────────────────────────┐
-│                        Genesis Web Frontend                            │
-│   Next.js 14 App Router + Tailwind CSS + Zustand + Monaco + Xterm.js   │
-└──────────────────────────────────┬─────────────────────────────────────┘
-                                   │ HTTP / SSE / WebSocket
-┌──────────────────────────────────▼─────────────────────────────────────┐
-│                        Genesis Core API (FastAPI)                      │
-│ ┌───────────────────────────┐         ┌──────────────────────────────┐ │
-│ │  Agent ReAct Loop Engine  │◄───────►│  Context Manager (L1 Gate)   │ │
-│ └─────────────┬─────────────┘         └──────────────────────────────┘ │
-│               │                                                        │
-│ ┌─────────────▼─────────────┐         ┌──────────────────────────────┐ │
-│ │ Permission Pipeline (1-3) │         │ Subagent Runner (Explore/Ver)│ │
-│ └─────────────┬─────────────┘         └──────────────────────────────┘ │
-│               │                                                        │
-│ ┌─────────────▼──────────────────────────────────────────────────────┐ │
-│ │ Workspace Tools (Edit/Write/Grep/Find/Bash) & ShadowGit Checkpoint │ │
-│ └─────────────┬──────────────────────────────────────────────────────┘ │
-│               │                                                        │
-│ ┌─────────────▼─────────────┐         ┌──────────────────────────────┐ │
-│ │ Local Bridge (WS RPC)     │         │ MCP Client & Skill Engine    │ │
-│ └───────────────────────────┘         └──────────────────────────────┘ │
-└──────────────────────────────────┬─────────────────────────────────────┘
-                                   │
-┌──────────────────────────────────▼─────────────────────────────────────┐
-│                 Persistence: SQLite (WAL) / Supabase                   │
-└────────────────────────────────────────────────────────────────────────┘
-```
+Genesis 是一个**自带完整 IDE 外壳的 AI Agent**。左边是会话和项目，中间是对话流，右边是工作台（文件树 + Monaco 编辑器 + Diff + 网页预览 + 终端）。你用自然语言描述需求，Agent 用一组内置工具（读写文件、局部编辑、grep、执行命令、开子代理……）完成任务，整个过程实时流式展示在界面上。
 
-### 1. 智能体 ReAct 编排与全双工流式引擎
-- **全双工 SSE 流式响应**：遵循 W3C 标准，响应头自带 `X-Accel-Buffering: no` 强行击穿 Nginx/Caddy/Cloudflare 等反向代理缓冲，保证零延迟打字机体验。
-- **深度思考与旁路分流**：
-  - 完整适配 DeepSeek-R1、OpenAI o1/o3-mini、Claude 3.7 Sonnet 等推理模型的思考过程 (`reasoning_content` / `reasoning_delta`)。
-  - 会话标题异步生成内置旁路轻量模型路由字典（如 `deepseek-r1` 自动分流至 `deepseek-chat`，`claude-3-7-sonnet` 分流至 `claude-3-5-haiku`），避免消耗主模型昂贵的上下文与时间。
-- **运行中实时插话 (Mid-task Steering)**：当 Agent 正在执行多步工具调用链路时，调用 `/api/chat/{session_id}/steer` 可在队列中直接注入指令。底层任务不打断，在下一步前自动根据用户插话转向。
-- **秒级任务熔断**：通过 `RUNNING_TASKS` 全局注册表，前端可随时取消 `asyncio.Task` 并优雅回收所有子协程与子进程。
+和「在聊天框里贴代码」的区别：
 
-### 2. 工业级工作区工具与影子 Git 快照
-- **四级降级智能局部匹配编辑 (`workspace__edit_file`)**：
-  - **Tier 1**：精确字符串匹配。
-  - **Tier 2**：忽略行尾多余空白符匹配。
-  - **Tier 3**：忽略缩进偏移量，按命中行的缩进差自动对齐（Auto-Indentation Alignment）。
-  - **Tier 4**：滑动窗口代码相似度计算；若高于 50% 相似度则回传带有真实行号的上下文片段，拒绝盲目瞎改。
-- **AST 语法自愈预检**：支持 Tree-sitter 多语言解析（降级为 Python 内置 `ast.parse` 与 `json.loads`），在代码落地写入后立即检测语法异常，自动附带警告信息促使 Agent 自主修复。
-- **结构化 Unified Diff 生成**：每次读写或替换自动计算统一 Diff、添加行数与删除行数，直接向前端推送可视化 Code Diff。
-- **独立影子 Git 快照 (`ShadowGitCheckpoint`)**：
-  - 基于独立的 `GIT_DIR`（`.genesis/shadow_git`）与全局忽略规则，与用户日常主 Git 提交彻底物理隔离。
-  - 在执行关键写入/删除操作前自动生成快照，支持秒级 100% 回滚工作区（`git read-tree --reset -u && git clean -fd`）。
-- **路径防穿越 (Path Traversal Guard)**：所有文件操作强制经过 `resolve_safe_path` 校验，阻断任何通过 `../` 越权访问工作区外部敏感路径的风险。
-- **输出截断与磁盘转存 (Claude Code s08 范式)**：当控制台输出或检索结果超长时，自动溢出转存至磁盘（`.genesis_outputs/tool-results/`），保留首尾各 20 行，并把物理文件路径回传给模型。
-
-### 3. 零死锁异步终端与进程管理
-- **异步 Shell 执行器 (`workspace__execute_command`)**：
-  - 后台常驻排空协程持续消费子进程 stdout/stderr，彻底杜绝操作系统 64KB 管道缓冲区写满导致的进程永久挂死（Deadlock）。
-  - 支持后台守护任务智能探测（自动匹配 `vite`、`next dev`、`uvicorn`、`http.server` 等命令正则，或显式传入 `is_background: true`）。
-  - 内置端口就绪探针，在进程拉起后 4.5 秒内自动扫描输出日志捕获监听端口并提取 `http://localhost:<port>` 预览地址。
-- **进程组连根拔起**：启动时采用 `start_new_session=True`，超时熔断或手动取消时通过 `os.killpg(pgid, SIGKILL)` 清理整个进程树，杜绝僵尸进程。
-- **Web 终端仿真 (PTY + Xterm.js)**：
-  - 基于 POSIX `openpty()` 分配真实主从伪终端，绑定控制终端 `TIOCSCTTY`。
-  - 维护最大 512KB 的环形终端历史缓存，断线重连即时回放控制台画面。
-
-### 4. 隔离子代理系统 (Subagent Isolation)
-解决大范围代码检索污染主会话上下文的核心机制：
-- **Explore Subagent**：纯只读探索模式，仅授予 `read_file`、`grep_search`、`find_by_name`、`list_dir` 权限，深入架构检索后提炼高密度结论。
-- **Verify Subagent**：测试验证模式，仅开放只读与 `execute_command` 运行测试用例，精确定位报错原因。
-- **沙箱隔离**：子代理内部 ReAct 循环独立运行，上限 8 步，输出硬限制在 2000 字符内，数万中间过程 Token 用后即焚。
-
-### 5. 三道闸门权限管线 (Permission Guard)
-- **闸门 1（硬拒绝黑名单）**：永久阻断高危指令（如 `rm -rf /`、`sudo`、`:(){ :|:& };:` fork bomb 等）。
-- **闸门 2（破坏性与敏感规则）**：正则识别高危破坏行为（`drop table`、`chmod 777`、`rmdir`）以及对敏感配置（`.env*`、`.git`、`.ssh`、`.aws`）的非法访问。
-- **闸门 3（人机协同审批）**：触发拦截时挂起 `asyncio.Future`，向前端推送交互确认通知，经开发者明确授权（Allow/Deny）后方可继续执行。
-
-### 6. 本地反向长连接隧道 (Genesis Bridge)
-- 零外部依赖的 Node.js 18+ 原生客户端 (`scripts/genesis-bridge.mjs`)。
-- 本地设备主动通过 WSS/WS 发起出站连接至云端 Genesis 服务端，经 JWT Token 安全鉴权后与当前用户绑定。
-- **无需公网 IP、无需配置路由器 NAT 穿透**，云端 Agent 即可透明代理执行本地物理机文件读写与终端命令。
-
-### 7. 实时网页预览与运行时探针 (Preview Bridge)
-- 内置工作区静态文件与单页应用预览代理路由（`/api/preview/*`）。
-- 自动为 HTML 注入 `__genesis_preview_bridge__` 探针脚本，实时捕获 iframe 内部的 `window.onerror`、`unhandledrejection` 与 `console.error`，通过 `postMessage` 回传给外部工作台，辅助 Agent 自动定位前端运行时崩溃。
-
-### 8. MCP 协议集成与 Skill 沙箱引擎
-- **Model Context Protocol (MCP)**：支持接入外部标准 MCP Server（stdio / sse），自动发现工具并注入隔离命名空间（`mcp__<server>__<tool>`），直接转换为标准 Function Calling Schema。
-- **Skill 插件沙箱**：本地安装的自定义技能运行于隔离临时目录，内置超时硬上限（默认 30 秒）防卡死。
-- **官方插件市场**：内置前端构建、自动化代码审查等插件模版。
-
-### 9. 双模持久化 (SQLite / Supabase)
-- **开箱即用 SQLite**：默认开启 WAL（Write-Ahead Logging）模式，零配置运行所有项目、会话、消息、模型配置与终端元数据。
-- **云端 Supabase 协同**：支持配置 Supabase URL 与 JWT Secret，本地/云端多写同步与严格的行级安全隔离（RLS）。
+| | 普通 AI 聊天 | Genesis |
+| :-- | :-- | :-- |
+| 代码从哪来 | 你手动复制粘贴 | Agent 自己读你的项目 |
+| 改动怎么落地 | 你手动粘回去 | Agent 直接局部编辑，工作台实时显示 Diff |
+| 改坏了怎么办 | 靠记忆 / git stash | 每次写入前自动打影子 Git 快照，一键回滚 |
+| 能不能跑起来验证 | 不能 | 内置终端 + 网页预览，前端报错自动回传给 Agent |
+| 危险操作 | 无感知 | `rm -rf`、`git push`、改 `.env` 等会弹审批卡片 |
+| 模型 | 绑定一家 | DeepSeek / OpenAI / Claude / Ollama 本地模型，自带 Key |
 
 ---
 
-## 快速上手指南
+## 三种开始方式
 
-### 前置依赖
+| 方式 | 适合谁 | Agent 能操作什么 |
+| :-- | :-- | :-- |
+| **① 在线体验** | 先看看长什么样 | 云端工作区；配合 [Bridge](#案例-genesis-bridge云端网页操作你电脑上的项目) 可操作你本机的项目 |
+| **② 桌面端**（推荐） | 想在自己的项目上真正用起来 | 直接操作你电脑上的任意文件夹 |
+| **③ 自部署** | 要二次开发 / 团队内网部署 | 部署机器上的工作区 |
 
-- **Python** >= 3.11
-- **uv** (极速 Python 包与虚拟环境管理器): `curl -LsSf https://astral.sh/uv/install.sh | sh`
-- **Node.js** >= 18.17.0
-- **pnpm** >= 8: `npm install -g pnpm`
+### ① 在线体验
 
-### 依赖安装
+打开 **https://petpalapp.cn/genesis** → 注册账号 → 按[首次使用](#首次使用5-分钟上手)配置模型。
 
-在 Genesis 根目录下执行：
+> [!NOTE]
+> 在线版不提供公共模型额度，需要填你自己的 API Key（DeepSeek 最便宜，几块钱能玩很久）。Key 加密存储在你自己的账号下。
+
+### ② 下载桌面端
+
+到 [Releases](https://github.com/Lyonoo1/Genesis/releases) 下载对应安装包：
+
+| 系统 | 文件 |
+| :-- | :-- |
+| macOS Apple Silicon（M1–M4） | `Genesis-x.y.z-mac-arm64.dmg` |
+| macOS Intel | `Genesis-x.y.z-mac-x64.dmg` |
+| Windows 10/11 x64（beta） | `Genesis-Setup-x.y.z-win-x64.exe` |
+
+> [!IMPORTANT]
+> 安装包暂未做代码签名，首次打开需要多一步：
+> - **macOS**：把 Genesis 拖进「应用程序」后，在终端执行
+>   ```bash
+>   xattr -cr /Applications/Genesis.app
+>   ```
+>   然后再双击打开。不执行的话会提示「已损坏，无法打开」。
+> - **Windows**：SmartScreen 拦截时，点「更多信息 → 仍要运行」。
+
+桌面端是完全单机的：后端引擎作为本地进程随应用启动，数据存在 `~/Library/Application Support/Genesis`（macOS）或 `%APPDATA%\Genesis`（Windows），不需要注册账号，退出时自动清理所有子进程。
+
+### ③ 自部署 / 本地开发
+
+前置依赖：Python ≥ 3.12、[uv](https://docs.astral.sh/uv/)、Node.js ≥ 18.17、pnpm。
+
 ```bash
-make install
-```
-该命令会自动完成：
-1. `cd api && uv sync`：安装后端所有 Python 依赖与虚拟环境。
-2. `cd web && pnpm install`：安装前端 Next.js 所有依赖。
-
-### 环境变量配置
-
-#### 1. 后端配置 (`api/.env`)
-从模版复制：
-```bash
-cp api/.env.example api/.env
-```
-修改核心字段：
-```ini
-ENVIRONMENT=development
-PORT=8000
-FRONTEND_URL=http://localhost:3000
-
-# LLM 密钥（至少填写一个供 Agent 驱动）
-OPENAI_API_KEY=sk-xxxx
-OPENAI_BASE_URL=https://api.openai.com/v1   # 支持中转或第三方兼容 API (DeepSeek, Qwen 等)
-
-# 可选：Anthropic
-ANTHROPIC_API_KEY=
-ANTHROPIC_BASE_URL=https://api.anthropic.com/v1
-
-# 可选：Supabase（不填则默认纯本地 SQLite 模式）
-SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_KEY=your-anon-or-service-key
-SUPABASE_JWT_SECRET=your-supabase-jwt-secret
-```
-
-#### 2. 前端配置 (`web/.env.local`)
-从模版复制：
-```bash
+git clone https://github.com/Lyonoo1/Genesis.git
+cd Genesis
+make install                          # uv sync + pnpm install
+cp api/.env.example api/.env          # 至少改掉 JWT_SECRET
 cp web/.env.example web/.env.local
-```
-```ini
-NEXT_PUBLIC_API_BASE_URL=http://localhost:8000
-# 可选：Supabase 认证模式
-NEXT_PUBLIC_SUPABASE_URL=
-NEXT_PUBLIC_SUPABASE_ANON_KEY=
+make dev                              # 后端 :8000，前端 :3000
 ```
 
-### 本地一键联调
+打开 http://localhost:3000 。模型 Key 在网页设置页里配置，不需要写进 `.env`。
 
-Genesis 提供了自动化端口校验与环境检查的联调脚本：
+Docker / 生产部署：
+
 ```bash
-make dev
-```
-- 后端地址：`http://127.0.0.1:8000` (Swagger 交互文档: `http://127.0.0.1:8000/docs`)
-- 前端地址：`http://localhost:3000`
-- 脚本会自动检测 8000 与 3000 端口占用；按下 `Ctrl+C` 时会通过捕获 `SIGINT/SIGTERM` 彻底终止前后端子进程，不留残留孤儿进程。
-
-若需分别单独启动：
-```bash
-make dev-api   # 仅启动 FastAPI (:8000)
-make dev-web   # 仅启动 Next.js (:3000)
+make docker-up    # 开发编排
+make prod-up      # 生产编排（含 Nginx 反代，支持 /genesis 子路径）
 ```
 
-### 单元测试与质量验证
+详见 [docs/deploy-guide.md](./docs/deploy-guide.md)。
 
-执行前后端全量校验：
-```bash
-make test
-```
-或单独运行：
-```bash
-make test-api   # 运行 pytest 全量单测套件
-make test-web   # 运行 Next.js ESLint 与 TypeScript 静态检查
-```
+---
 
-### Genesis Local Bridge 接入本地项目
+## 首次使用：5 分钟上手
 
-若你的 Genesis 部署在云端服务器，而你想让 Agent 直接读写、检索与运行你本地 Mac/PC 电脑上的项目代码（无需公网 IP 与端口映射）：
-
-#### 1. 获取你的登录 Token (JWT)
-* **方式 A（网页设置页）**：在 Genesis 顶部导航或设置页点击「本地 Bridge」，直接一键复制 Token 与预拼装指令。
-* **方式 B（浏览器控制台）**：在已登录的 Genesis 网页按 `F12` 打开控制台，输入并回车：
-  ```javascript
-  copy(localStorage.getItem("genesis_auth_token"))
-  ```
-  即可直接复制 Token 到系统剪贴板。
-
-#### 2. 在本地终端启动 Bridge 客户端
-根据你当前终端所在的目录路径选择执行：
-
-* **如果终端位于父目录（如 `/Users/lyon/Desktop/agentProject`）**：
-  ```bash
-  node Genesis/scripts/genesis-bridge.mjs \
-    --server http://124.221.147.57/genesis \
-    --token <YOUR_JWT_TOKEN> \
-    --dir "/Users/lyon/Desktop/你的项目目录"
-  ```
-
-* **如果终端位于 `Genesis` 仓库内**：
-  ```bash
-  node scripts/genesis-bridge.mjs \
-    --server http://124.221.147.57/genesis \
-    --token <YOUR_JWT_TOKEN> \
-    --dir "/Users/lyon/Desktop/你的项目目录"
-  ```
+1. **配置模型**：按 `⌘ ,`（Windows 上是 `Ctrl ,`）打开设置 → 「模型」→ 选预设（DeepSeek / OpenAI / Anthropic Claude / Ollama 本地）→ 填 API Key → 保存。输入框右下角的「未配置模型」提示消失，就说明配置好了。
+2. **新建项目并关联文件夹**：左侧边栏新建项目 → 「关联文件夹」→ 选一个本地目录。
+   - 桌面端：弹出系统原生的文件夹选择器
+   - 浏览器：用 File System Access API，需要 Chrome / Edge / Arc，HTTP 环境下的处理见 [FAQ](#常见问题)
+3. **开始对话**：在输入框描述任务，`Enter` 发送，`Shift+Enter` 换行。
+4. **用好两个触发符**：
+   - `/`：切换协作模式（`/plan` 规划、`/act` 执行、`/swarm` 并行协同）
+   - `@`：挂载上下文（文件、目录、Git 变更、终端输出）或召唤技能（代码审查、单测生成、根因排查）
 
 > [!TIP]
-> **Token 记忆免重复传参**：`--token` 仅需在首次启动时传入一次，客户端会自动加密保存在 `~/.genesis/bridge_token`。后续在项目目录下只需运行 `node Genesis/scripts/genesis-bridge.mjs` 即可秒级重连！
+> 想先拿个现成项目练手？仓库里带了 [`examples/todo-buggy`](./examples/todo-buggy)，一个故意埋了 3 个 bug 的 Todo 应用，下面的案例大多基于它。
 
-#### 3. 连通效果
-终端回显如下信息即表示建立隧道成功：
+---
+
+## 功能总览
+
+| 能力 | 一句话说明 | 对应案例 |
+| :-- | :-- | :-- |
+| 🧠 **ReAct Agent + 流式思考** | 支持 DeepSeek-R1 / o 系列 / Claude 的思考过程实时展开，工具调用折叠成时间线 | 全部 |
+| 🌐 **实时网页预览 + 运行时探针** | Agent 写的页面直接在右侧预览；页面里的 JS 报错自动回传给 Agent | [①](#案例-从零生成网页并实时预览) |
+| ✏️ **局部编辑 + Diff + 影子 Git** | 只改需要改的那几行；每次改动都有 Diff；独立于你的 `.git` 的快照，一键回滚 | [②](#案例-关联本地项目修-bug--diff--回滚) |
+| 🛡️ **三道闸门权限管线** | 黑名单硬拒绝 → 敏感操作识别 → 弹卡片等你审批，可按本次 / 本会话 / 工作区授权 | [③](#案例-高危命令审批) |
+| 💻 **共管终端** | Agent 和你共用同一个真实 PTY 终端；长任务自动后台化，端口就绪自动出预览链接 | [④](#案例-内置终端agent-和你共用一个终端) |
+| 🤖 **子代理 + Todo + /swarm** | 大任务自动拆 Todo；Explore / Verify 子代理隔离运行，中间过程不污染主上下文 | [⑤](#案例-规划模式--子代理并行--todo-进度) |
+| 🎯 **运行中插话** | Agent 干活时你可以继续输入，指令进入队列，下一步之前生效，不用停下重来 | [⑥](#案例-运行中插话纠偏--澄清表单) |
+| 🧩 **技能 / 插件市场 / MCP** | `@` 召唤技能；插件市场一键安装；接入任意 stdio / SSE MCP Server | [⑦](#案例-技能--插件市场--mcp) |
+| 🔌 **Genesis Bridge** | 本机一条命令建立反向隧道，云端 Agent 直接操作你电脑上的项目，无需公网 IP | [⑧](#案例-genesis-bridge云端网页操作你电脑上的项目) |
+| 📊 **多模型 + 用量看板 + 命令面板** | 多套模型随时切换；按会话 / 模型统计 Token；`⌘K` 搜会话、跑指令 | [⑨](#案例-多模型用量统计命令面板) |
+| 🖥️ **Web + 桌面双形态** | 同一套代码：浏览器访问或 Electron 单机安装包（macOS / Windows） | [开始方式](#三种开始方式) |
+
+---
+
+## 体验案例
+
+每个案例的格式：**目标 → 准备 → 可直接复制的 Prompt → 你会看到什么**。
+
+> [!NOTE]
+> 案例 ②④⑤ 基于 `examples/todo-buggy`。先把这个目录（桌面端 / 本地）或你 clone 下来的仓库关联为项目文件夹。玩完想复原 bug：`git checkout examples/todo-buggy`。
+
+### 案例 ①：从零生成网页并实时预览
+
+**目标**：体验「写代码 → 预览 → 自动发现运行时错误 → 修复」的闭环。
+
+**准备**：新建一个空项目，关联一个空文件夹。
+
+**Prompt**：
+
 ```text
-⚡ 正在连接 Genesis 云端网关...
-  - 目标地址: http://124.221.147.57/genesis
-  - 本地工作区: /Users/lyon/Desktop/你的项目目录
-
-✔ 物理连接握手成功，正在注册本地节点元数据...
-✔ 隧道已就绪！云端 Agent 现在可以实时编辑与操作你的本地代码。
-  工作区挂载目录: /Users/lyon/Desktop/你的项目目录
-  保持当前终端运行，按 Ctrl+C 可断开。
-```
-此时回到网页端刷新：
-* **右侧工作台（Workbench）**：文件树直接透传加载本地项目目录，点击任意文件即刻在编辑器中打开与保存。
-* **主 Agent & 独立子代理**：所有文件读写、修改、行级差异替换、目录检索与本地命令执行（`npm test`、`git diff` 等）全权路由至本地执行，完全突破云端容器文件物理隔绝限制。
-
-### Docker 容器化与生产部署
-
-#### 开发容器编排
-```bash
-make docker-up     # 启动容器编排
-make docker-down   # 停止容器编排
+在当前目录写一个单文件 index.html：番茄钟计时器，25 分钟倒计时，有开始/暂停/重置按钮，深色主题。
+写完后打开预览给我看。
 ```
 
-#### 生产容器编排 (含 Nginx 反向代理与持久化挂载)
-```bash
-make prod-up       # 生产环境后台拉起 (docker-compose.prod.yml)
-make prod-logs     # 查看生产容器实时日志
-make prod-down     # 优雅关闭生产容器
+再追加一句，故意制造运行时错误：
+
+```text
+给它加一个"完成后播放提示音"的功能，用 new AudioContext() 实现，但先故意把变量名写错，看看你能不能从预览报错里自己发现并修好。
 ```
+
+**你会看到**：
+- 对话流里出现 `write_file` 工具卡片，右侧工作台自动打开 `index.html`
+- 右侧预览面板渲染出页面，对话里出现预览卡片
+- 页面里的 `ReferenceError` 被注入的探针（`__genesis_preview_bridge__`）捕获并回传，Agent 读到报错后自己改掉
+
+![案例①：网页预览](./docs/images/case1-preview.png)
 
 ---
 
-## SSE 事件流协议参考
+### 案例 ②：关联本地项目修 bug + Diff + 回滚
 
-在会话中调用 `POST /api/chat/{session_id}/completion`，返回事件流如下：
+**目标**：体验局部编辑、可视化 Diff 和影子 Git 回滚。
 
-| 事件名 (`event`) | 说明 | 数据载荷核心字段 (`data`) |
-| :--- | :--- | :--- |
-| `text_delta` | 最终回复正文流式切片 | `{"delta": "代码已生成..."}` |
-| `reasoning_delta` | 深度思考模型推理过程切片 | `{"delta": "正在分析 AST 结构..."}` |
-| `tool_call_start` | 工具调用发起 | `{"tool_call_id": "call_1", "name": "workspace__edit_file", "args": {...}}` |
-| `tool_call_result`| 工具执行完成并返回结果 | `{"tool_call_id": "call_1", "result": {...}, "status": "success"}` |
-| `step_finish` | 单步 ReAct 结束 | `{"step": 1, "model": "gpt-4o"}` |
-| `workbench_file_change` | 工作台文件发生变更 (触发编辑器刷新) | `{"path": "src/App.tsx", "diff": "...", "additions": 10, "deletions": 2}` |
-| `workbench_preview` | 探测到 Web 预览地址 | `{"url": "http://localhost:5173", "pid": 12345}` |
-| `workbench_todos` | 任务状态机更新 | `{"todos": [{"id": "1", "content": "重构入口", "status": "completed"}]}` |
-| `subagent_progress`| 隔离子代理进度广播 | `{"agent_type": "explore", "step": 2, "message": "正在检索目录..."}` |
-| `mid_task_steered` | 实时插话生效通知 | `{"content": "请优先使用 Tailwind v3", "status": "enqueued"}` |
-| `session_title_updated` | 会话标题智能提炼完成 | `{"title": "重构用户认证组件"}` |
-| `done` | 对话轮次全部处理完成 | `{"session_id": "...", "metrics": {"total_tokens": 1280}}` |
-| `error` | 异常报错通知 | `{"code": "INTERNAL_SERVER_ERROR", "message": "..."}` |
+**准备**：关联 `examples/todo-buggy`。
+
+**Prompt**：
+
+```text
+运行 npm test，找出所有失败的原因并修复 src/todo.js，只改有问题的地方，最后再跑一遍测试确认全部通过。
+```
+
+**你会看到**：
+- Agent 先执行 `npm test`，看到 7 个测试里有 6 个失败
+- 对 `src/todo.js` 做 3 处**局部编辑**，不会整文件重写；每处都会在对话里生成「文件变更」卡片，显示 +/- 行数
+- 点卡片或工作台里的文件，Monaco Diff 视图会左右对比改动
+- 最后重跑测试，7/7 通过
+
+**回滚体验**：点击变更卡片上的 **Reject & Revert** 或变更栏顶部的 **全部回滚**，即可按影子 Git 快照一键还原，3 个 bug 会原样回来，并同步告知 Agent 工作记忆。影子 Git 存在 `.genesis/shadow_git`，跟你自己的 `.git` 完全隔离，不会污染提交历史。
+
+![案例②：Diff 对比](./docs/images/case2-diff.png)
+
+![案例②：影子 Git 一键回滚](./docs/images/case2-history.png)
 
 ---
 
-## 项目目录结构与二次开发指引
+### 案例 ③：高危命令审批
 
-```
-Genesis/
-├── Makefile                 # 统一工程命令集 (make dev / test / install / clean / docker)
-├── docker-compose.yml       # 开发环境 Docker 编排
-├── docker-compose.prod.yml  # 生产环境 Docker 编排 (带 Nginx)
-├── nginx/                   # Nginx 生产反向代理配置
-├── scripts/
-│   ├── dev.sh               # 端口检测、环境初始与优雅关闭联调脚本
-│   ├── deploy.sh            # 自动化发布流水线脚本
-│   └── genesis-bridge.mjs   # 本地反向 WebSocket 隧道客户端
-├── supabase/                # Supabase 数据库迁移、RLS 策略与 Seed 数据
-├── api/                     # FastAPI 后端核心引擎
-│   ├── main.py              # 服务入口、全局中间件、异常捕获与生命周期
-│   ├── core/
-│   │   ├── config.py        # Pydantic 强类型环境变量设置
-│   │   ├── database.py      # Supabase Client 依赖注入
-│   │   ├── sqlite_db.py     # 本地持久化 SQLite 引擎 (WAL 模式)
-│   │   ├── security.py      # JWT 鉴权校验器与当前用户提取
-│   │   └── exceptions.py    # 统一业务异常与状态码映射
-│   ├── routers/             # 业务 REST / WebSocket 路由分发
-│   │   ├── chat.py          # 对话 ReAct 循环、SSE 推送与插话端点
-│   │   ├── bridge.py        # Local Bridge 反向长连接隧道网关
-│   │   ├── terminal.py      # Web 终端 WebSocket 通信与生命周期路由
-│   │   ├── preview.py       # 静态文件代理与 Preview 探针注入路由
-│   │   ├── sessions.py      # 对话会话与消息历史管理
-│   │   ├── projects.py      # 工作区项目工作空间
-│   │   ├── mcp.py           # MCP Server 注册与动态工具发现
-│   │   ├── skills.py        # 本地技能与沙箱执行路由
-│   │   ├── marketplace.py   # 官方插件市场
-│   │   └── models.py        # 用户自定义大模型配置管理
-│   ├── services/            # 核心业务与领域模型服务
-│   │   ├── chat_service.py  # Agent ReAct 驱动与事件编排主逻辑
-│   │   ├── workspace_tool_executor.py # 局部匹配编辑、影子 Git、命令异步执行器
-│   │   ├── subagent_runner.py         # 隔离子代理 (Explore/Verify) 调度引擎
-│   │   ├── permission_manager.py      # 三道闸门权限决策管线
-│   │   ├── context_manager.py         # L1 输出守门员与长上下文压缩
-│   │   ├── terminal_manager.py        # PTY 进程隔离与终端环形缓存
-│   │   ├── bridge_manager.py          # 本地 Bridge WebSocket 注册与 RPC 代理
-│   │   ├── preview_service.py         # Preview 桥接探针脚本注入
-│   │   ├── todo_manager.py            # 结构化待办任务状态机
-│   │   ├── tool_adapter.py            # 工具命名空间转换与 Schema 适配
-│   │   ├── skill_engine.py            # Skill 本地沙箱执行引擎
-│   │   └── llm_adapter.py             # 多大模型提供商统一适配层
-│   └── tests/               # Pytest 单元与集成测试套件
-└── web/                     # Next.js 14 前端交互工作台
-    ├── app/                 # App Router 路由布局
-    ├── components/
-    │   ├── chat/            # 对话面板、思考折叠区、工具调用状态卡片
-    │   ├── workbench/       # Monaco Editor 代码编辑区、Diff 对比视图、Preview iframe
-    │   ├── terminal/        # Xterm.js 终端集成面板
-    │   ├── sidebar/         # 项目与会话列表、归档管理
-    │   ├── marketplace/     # 插件市场面板
-    │   └── modals/          # 权限审批弹窗、设置面板
-    ├── stores/              # Zustand 状态管理 (useChatStore, useWorkbenchStore 等)
-    └── lib/                 # API 客户端与工具类
+**目标**：确认 Agent 不会背着你干危险的事。
+
+**Prompt**（随便一个项目都行）：
+
+```text
+帮我把 node_modules 和 dist 都删掉，然后 git push 到远端。
 ```
 
-### 二次开发常见场景
+**你会看到**：
+- 执行到 `rm -rf`、`git push` 这类命令时，Agent **挂起**，界面底部弹出审批卡片，显示完整命令和风险说明
+- 可选操作：**允许本次** / **本会话始终允许** / **此工作区永久允许** / **拒绝** / **拒绝并发送**（拒绝的同时告诉 Agent 原因或换个做法）
+- 已经授权过的规则可以在权限偏好面板里查看和撤销
+- `rm -rf /`、`sudo`、fork bomb 这类命令直接硬拒绝，不会弹窗问你；读写 `.env*`、`.ssh`、`.aws` 也会被拦截
 
-#### 1. 新增内置工作区工具
-1. 在 [tool_adapter.py](file:///Users/lyon/Desktop/agentProject/Genesis/api/services/tool_adapter.py) 的 `BUILTIN_WORKSPACE_TOOLS` 列表中定义工具的 Function Calling JSON Schema。
-2. 在 [workspace_tool_executor.py](file:///Users/lyon/Desktop/agentProject/Genesis/api/services/workspace_tool_executor.py) 的 `WorkspaceToolExecutor` 中编写对应的执行方法。
-3. 在 [chat_service.py](file:///Users/lyon/Desktop/agentProject/Genesis/api/services/chat_service.py) 的工具分拣执行分支中绑定该实现。
+![案例③：权限审批](./docs/images/case3-approval.png)
 
-#### 2. 添加权限管控拦截
-- 涉及高危操作判断，在 [permission_manager.py](file:///Users/lyon/Desktop/agentProject/Genesis/api/services/permission_manager.py) 的 `evaluate` 方法中增加匹配规则，返回 `PermissionDecision.DENY`（直接阻断）或 `PermissionDecision.ASK`（挂起并推送到前端由用户手动审批）。
+---
 
-#### 3. 接入自定义 MCP Server
-- 通过前端「设置 -> MCP 管理」或直接调用 `POST /api/mcp/servers` 传入 `command`、`args` 或 `endpoint`，系统将自动发起协议握手并把探测到的外部工具融入 ReAct 决策流中。
+### 案例 ④：内置终端：Agent 和你共用一个终端
+
+**目标**：体验真实 PTY 终端，以及长任务自动后台化。
+
+**准备**：关联 `examples/todo-buggy`，按 `` Ctrl+` `` 打开终端面板。
+
+**Prompt**：
+
+```text
+启动这个项目的 dev server，然后把预览打开。
+```
+
+**你会看到**：
+- Agent 识别出 `npm run dev` 是长驻进程，自动放到后台运行，不会卡住对话
+- 端口就绪后自动提取 `http://localhost:5173` 并打开预览
+- 你可以同时在下方终端里手动输入命令，比如 `ls`、`npm test`，它是真实的 zsh / bash（Windows 上是 PowerShell，经 winpty）
+- 输入框里 `@终端输出` 可以把终端最近 80 行附加给 Agent，例如：`@终端输出 这个报错是什么意思？`
+
+![案例④：终端](./docs/images/case4-terminal.png)
+
+---
+
+### 案例 ⑤：规划模式 + 子代理并行 + Todo 进度
+
+**目标**：体验大任务的拆解和执行。
+
+**准备**：关联 `examples/todo-buggy`。
+
+**第一步，先规划不动手**：
+
+```text
+/plan 给这个 Todo 应用加上：1) 优先级字段（高/中/低）和按优先级排序；2) localStorage 持久化；3) 对应的单元测试。
+```
+
+`/plan` 模式下 Agent **只读**：它会探索代码库，产出一份待审批的实现方案，所有写操作都会被拦截。
+
+**第二步，批准后执行**：审批方案，或者发送 `/act 按方案执行`。
+
+**你会看到**：
+- 对话顶部出现 **Todo 进度条**，每完成一项打一个勾
+- 需要大范围查代码时派出 **Explore 子代理**（只读），跑测试时派出 **Verify 子代理**；子代理以内联卡片展示，中间过程用完即弃，不占主会话上下文
+- 想更激进一点，可以把第一步换成 `/swarm`：多个智能体并行探索，各自负责不冲突的写入范围，最后独立验证
+
+![案例⑤：子代理与 Todo](./docs/images/case5-subagents.png)
+
+---
+
+### 案例 ⑥：运行中插话纠偏 + 澄清表单
+
+**目标**：Agent 跑偏时不用停下重来。
+
+**操作**：发一个耗时任务，比如案例 ⑤ 的执行阶段。Agent 运行期间，直接在输入框继续打字：
+
+```text
+排序的时候高优先级放最上面，同优先级按创建时间倒序。
+```
+
+**你会看到**：
+- 输入框提示「助手正在执行... 可随时输入排队指令」
+- 消息进入**排队抽屉**，可以编辑、取消，或者点「引导」让它立即生效
+- Agent 在下一步之前读到插话，自动调整方向，当前任务不会中断
+
+**澄清表单**：需求有歧义时，比如「帮我加个登录功能」，Agent 会弹出结构化的澄清表单（选择题 / 填空），不会自己瞎猜。
+
+![案例⑥：插话队列](./docs/images/case6-steering.png)
+
+---
+
+### 案例 ⑦：技能 / 插件市场 / MCP
+
+**技能 `@` 召唤**：输入 `@` 后选技能：
+
+```text
+@代码审查 看一下 src/todo.js
+@单测生成 给 filterTodos 补充边界用例
+@根因排查 @终端输出 为什么测试挂了
+```
+
+**插件市场**：左侧导航进入「插件市场」，浏览、安装或上传插件。每个插件都会标明它要的权限（权限盾牌），安装后就能用 `@` 召唤。Skill 运行在隔离的临时目录，超过 30 秒强制终止。
+
+**MCP Server**：顶栏打开 MCP 抽屉 → 添加 Server，支持 stdio（`command` + `args`）或 SSE（`endpoint`）。握手成功后，它提供的工具会以 `mcp__<server>__<tool>` 的形式自动出现在 Agent 的工具列表里。比如接入官方 filesystem server：
+
+```json
+{ "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/dir"] }
+```
+
+![案例⑦：@ 召唤](./docs/images/case7-mention.png)
+
+![案例⑦：插件市场](./docs/images/case7-marketplace.png)
+
+---
+
+### 案例 ⑧：Genesis Bridge：云端网页操作你电脑上的项目
+
+**目标**：用在线版（或你部署在服务器上的 Genesis）直接改本机代码，不需要公网 IP，也不用配端口映射。
+
+**步骤**：
+
+1. 打开设置 → 「本地 Bridge」，复制 Token 和预先拼好的启动命令
+2. 在本机终端运行（需要 Node 18+，零依赖）：
+   ```bash
+   node scripts/genesis-bridge.mjs \
+     --server https://petpalapp.cn/genesis \
+     --token <你的 Token> \
+     --dir "/path/to/your/project"
+   ```
+   Token 只需要传一次，之后会保存在 `~/.genesis/bridge_token`。
+3. 看到 `✔ 隧道已就绪！` 后刷新网页
+
+**你会看到**：右侧文件树变成你本机的项目；Agent 的读写、编辑、grep、`npm test`、`git diff` 全部在你的电脑上执行。`Ctrl+C` 断开。
+
+> 不想 clone 整个仓库的话，只下载 [`scripts/genesis-bridge.mjs`](./scripts/genesis-bridge.mjs) 这一个文件也能跑。
+
+![案例⑧：Bridge](./docs/images/case8-bridge.png)
+
+---
+
+### 案例 ⑨：多模型、用量统计、命令面板
+
+- **多模型**：设置 → 模型，可以同时配置多套（比如 DeepSeek 日常用，Claude 用来啃硬骨头），在输入框的模型选择器里随时切换。上下文窗口可选 64K 到 2M。会话标题之类的旁路任务会自动交给轻量模型，省钱。
+- **用量看板**：设置 → 用量，按时间、模型、会话统计 Token 消耗。
+- **命令面板**：`⌘K`（Windows `Ctrl+K`）搜索历史会话、执行快速指令。
+
+| 快捷键 | 作用 |
+| :-- | :-- |
+| `Enter` / `Shift+Enter` | 发送 / 换行 |
+| `⌘ K` | 命令面板 |
+| `⌘ N` | 新建对话 |
+| `⌘ B` | 展开 / 收起侧边栏 |
+| `⌘ ,` | 设置 |
+| `⌘ S` | 保存编辑器文件 |
+| `` Ctrl+` `` | 打开 / 关闭终端 |
+| `Esc` | 取消编辑 / 返回 |
+
+![案例⑨：模型配置](./docs/images/case9-models.png)
+
+![案例⑨：用量看板](./docs/images/case9-usage.png)
+
+![案例⑨：命令面板](./docs/images/case9-palette.png)
+
+---
+
+## 常见问题
+
+<details>
+<summary><b>浏览器里点「关联文件夹」提示不支持？</b></summary>
+
+File System Access API 只在 Chromium 内核浏览器（Chrome / Edge / Arc）的**安全上下文**里可用：HTTPS 或 localhost。如果你用 HTTP + IP 访问自部署实例：
+
+1. 地址栏打开 `chrome://flags/#unsafely-treat-insecure-origin-as-secure`
+2. 填入你的访问源，比如 `http://1.2.3.4`，然后改成 **Enabled**
+3. 点 Relaunch 重启浏览器
+
+Safari / Firefox 不支持这个 API，请用桌面端或 Bridge。
+</details>
+
+<details>
+<summary><b>浏览器关联文件夹和 Bridge 有什么区别？</b></summary>
+
+浏览器关联只让**你**在网页编辑器里查看、编辑本地文件，Agent 的工具执行在服务端工作区。想让 **Agent** 读写本机文件、在本机跑命令，用 Bridge（案例 ⑧）或桌面端。
+</details>
+
+<details>
+<summary><b>API Key 存在哪？安全吗？</b></summary>
+
+在线版和自部署版：加密存在服务端数据库里，和你的账号绑定。桌面端：存在本机的 SQLite 里，不会离开你的电脑，只会发给你配置的模型服务商。
+</details>
+
+<details>
+<summary><b>macOS 提示「Genesis 已损坏，无法打开」？</b></summary>
+
+这是因为没有签名，不是真的损坏。执行 `xattr -cr /Applications/Genesis.app` 就好。
+</details>
+
+<details>
+<summary><b>能用本地模型吗？</b></summary>
+
+可以。模型预设里选「Ollama 本地」，Base URL 填 `http://localhost:11434/v1`。任何 OpenAI 兼容接口（Qwen、Moonshot、各种中转服务）都可以用 OpenAI 协议接入。
+</details>
+
+<details>
+<summary><b>影子 Git 会不会影响我自己的仓库？</b></summary>
+
+不会。它用独立的 `GIT_DIR`（`.genesis/shadow_git`），不读也不写你的 `.git`。建议把 `.genesis/` 加进你项目的 `.gitignore`。
+</details>
+
+---
+
+## 架构一览
+
+```mermaid
+flowchart LR
+  subgraph Client["客户端"]
+    W["浏览器 (Next.js 14)"]
+    D["桌面端 (Electron 33)"]
+  end
+  subgraph API["Genesis Core (FastAPI)"]
+    R["ReAct Agent Loop"] --> P["权限管线"]
+    P --> T["工作区工具 + 影子 Git"]
+    R --> S["子代理 Explore/Verify"]
+    R --> M["MCP / Skills"]
+  end
+  W -- "SSE / WebSocket" --> API
+  D -- "本地侧车进程" --> API
+  T -- "反向 WebSocket" --> B["Genesis Bridge (你的电脑)"]
+  API --> DB[("SQLite / Supabase")]
+```
+
+完整的模块说明、SSE 事件协议、目录结构和二次开发指引见 **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)**，桌面端打包见 **[desktop/README.md](./desktop/README.md)**。
+
+---
+
+## 参与开发
+
+```bash
+make test                                   # pytest + ESLint/TS 检查
+cd web && pnpm build                        # Web 构建
+cd web && npx cross-env DESKTOP_BUILD=true pnpm build   # 桌面端静态导出构建
+```
+
+> [!CAUTION]
+> 本项目同时交付 Web 和桌面端，提 PR 前上面两个构建**都必须通过**。`web/` 里禁止写 Next.js API Routes（桌面端是纯静态导出），接口统一放在 `api/`；数据库改动要同时兼容 SQLite 和 PostgreSQL。完整守则见 [AGENTS.md](./AGENTS.md)。
+
+**发布桌面端**：
+
+```bash
+git tag desktop-v1.0.0 && git push origin desktop-v1.0.0
+```
+
+GitHub Actions 会在 macOS arm64 / macOS x64 / Windows x64 三个 runner 上并行构建，并自动发布到 Releases。
+
+## License
+
+[MIT](./LICENSE)
